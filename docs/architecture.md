@@ -6,7 +6,7 @@
 
 YASH یک عامل، یک فرایند و یک حلقه است. دو هدف دارد: اجرای یک هارنس پایهٔ کارا، و تولید لاگ و متریکی که پرسش‌های «نامعلوم» پژوهش را با عدد جواب بدهد.
 
-عمداً ساخته نمی‌شود: compaction، memory، subagent، یادگیری خودکار، sandbox سیستم‌عامل، هزینهٔ دلاری، OpenTelemetry، رابط TUI، ابزار edit/patch، OpenAI Responses API و prompt caching. شرط افزودن هر کدام در بخش ۲ طرح آمده است.
+عمداً ساخته نمی‌شود: compaction، memory، subagent، یادگیری خودکار، sandbox سیستم‌عامل، هزینهٔ دلاری، OpenTelemetry، رابط فارسی و bidi، ماوس و scrollback در گفتگوی تمام‌صفحه، ابزار edit/patch، OpenAI Responses API و prompt caching. شرط افزودن هر کدام در بخش ۲ طرح آمده است.
 
 ## اجزا
 
@@ -14,7 +14,9 @@ YASH یک عامل، یک فرایند و یک حلقه است. دو هدف دا
 |---|---|
 | `src/types.ts` | قراردادهای مشترک: `Message`، `Completion`، `Provider`، `ToolSchema` |
 | `src/config.ts` | `DEFAULTS` و `loadConfig`؛ تنها منبع همهٔ تنظیم‌ها |
-| `src/fa.ts` | prompt سیستم، همهٔ متن‌های فارسی، رقم فارسی، تاریخ جلالی، نمایش کاراکترهای کنترلی |
+| `src/text.ts` | prompt سیستم، همهٔ متن‌های انگلیسی رابط، نمایش تاریخ UTC، نمایش کاراکترهای کنترلی |
+| `src/screen.ts` | چیدمان خالص گفتگوی تمام‌صفحه: ردیف‌ها با پهنای دقیق ترمینال؛ بدون I/O |
+| `src/tui.ts` | گفتگوی تمام‌صفحه: صفحهٔ جایگزین، کلید خام، تأیید درون گفتگو، بازگرداندن ترمینال |
 | `src/db.ts` | `Store`: جدول `sessions` و جدول append-only `events`، حذف secret پیش از ذخیره |
 | `src/tools.ts` | چهار ابزار، اعتبارسنجی ورودی، تأیید، سقف‌ها |
 | `src/metrics.ts` | متریک‌ها با SQL روی `events` |

@@ -26,7 +26,8 @@ npm run typecheck    # tsc --noEmit
 |---|---|---|
 | S1 | `node --test tests/core.test.ts tests/config.test.ts` | ۱۱ تست، ۰ شکست |
 | S2 | `node --test --test-skip-pattern="the CLI selects" tests/provider.test.ts tests/loop.test.ts tests/anthropic.test.ts` | ۱۶ تست، ۰ شکست |
-| P1 | `node --test` و `npx tsc --noEmit` | ۳۴ تست، ۰ شکست؛ exit 0 |
+| S3 | شش فایل تست غیر از `tests/tui.test.ts` | ۳۴ تست، ۰ شکست |
+| P1 | `node --test` و `npx tsc --noEmit` | ۴۰ تست، ۰ شکست؛ exit 0 |
 
 هر فرمان gate از طریق `node scripts/devmetrics.ts run <gate> -- <فرمان>` اجرا می‌شود و بعد از آن `node scripts/devmetrics.ts sync <gate>`. هر واگذاری به زیرعامل با `CARD=<شناسه> KIND=<implement|review|fix>` شروع می‌شود. دلیل و قالب داده در [dev-metrics.md](dev-metrics.md) است.
 
@@ -35,8 +36,8 @@ npm run typecheck    # tsc --noEmit
 - `enum`، `namespace` و parameter property ممنوع‌اند، چون Node فقط typeها را حذف می‌کند (`erasableSyntaxOnly`). importها پسوند `.ts` دارند.
 - وابستگی runtime اضافه نمی‌شود.
 - همهٔ فایل‌ها UTF-8 با پایان خط LF هستند (`.gitattributes`). prompt سیستم یک template literal است و با CRLF متنش عوض می‌شود.
-- هر متن قابل‌دیدن برای کاربر در `src/fa.ts` است. ذخیره‌سازی ISO-8601 و رقم لاتین است؛ فقط نمایش فارسی و جلالی است.
-- در regex برای رقم فارسی `[۰-۹]` بنویسید؛ `\d` آن را نمی‌گیرد.
+- هر متن قابل‌دیدن برای کاربر، انگلیسی و در `src/text.ts` است. رابط فارسی ندارد؛ دادهٔ فارسی بدون تغییر عبور می‌کند.
+- تاریخ: ذخیره ISO-8601 UTC؛ نمایش `YYYY-MM-DD HH:MM:SSZ`.
 - تنظیم تازه یک کلید در `DEFAULTS` در `src/config.ts` است. ثابت عددی در فایل‌های دیگر گذاشته نمی‌شود.
 - پروتکل تازه یک فایل است که `Wire` را پیاده می‌کند، به‌علاوهٔ یک خط در `WIRES` در `src/cli.ts`.
 - تست‌هایی که CLI را اجرا می‌کنند همیشه `--config` می‌دهند تا کانفیگ واقعی کنار هارنس نتیجه را عوض نکند.

@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>طرح رابط خط فرمان YASH</title>
+<style>
+  * { box-sizing: border-box; }
+  body { color: var(--foreground, #1c1e21); line-height: 1.7; }
+  h1 { font-size: 1.15rem; margin: 0 0 .25rem; }
+  p { margin: .4rem 0; }
+  .muted { color: var(--muted-foreground, #5b6370); font-size: .9rem; }
+  .bar { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin: .6rem 0; }
+  .bar > span, .bar > label { color: var(--muted-foreground, #5b6370); font-size: .9rem; min-width: 3.2rem; }
+  button, select {
+    font: inherit; color: inherit; background: var(--card, transparent);
+    border: 1px solid var(--border, #c9ced6); border-radius: 6px; padding: .3rem .7rem; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent, #2563eb); }
+  button:focus-visible, select:focus-visible, .term:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: 2px; }
+  button[aria-pressed="true"] { border-color: var(--accent, #2563eb); box-shadow: inset 0 -3px 0 var(--accent, #2563eb); font-weight: 600; }
+  [hidden] { display: none !important; }
+
+  /* The terminal keeps its own fixed palette: it is a picture of a terminal, not part of the page theme. */
+  .term {
+    direction: ltr; background: #15171c; color: #d6d9df; border-radius: 8px; padding: .8rem 1rem; margin: .6rem 0;
+    font: 13px/1.6 "Cascadia Mono", Consolas, "DejaVu Sans Mono", "Vazirmatn", "Segoe UI", Tahoma, monospace;
+  }
+  .ln { min-height: 1.6em; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .m-nobidi .ln { unicode-bidi: bidi-override; }
+  .c-cmd, .c-note { color: #8b93a1; }
+  .colored .c-dim, .colored .c-body { color: #8b93a1; }
+  .colored .c-call { color: #6cc5d9; }
+  .colored .c-ok { color: #7fd18b; }
+  .colored .c-err { color: #ff8a80; }
+  .colored .c-ask { color: #e8c66a; }
+
+  .tui { display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 0; padding: 0; }
+  .tui > div { padding: .5rem .8rem; }
+  .tui-head { grid-column: 1 / -1; background: #232733; border-radius: 8px 8px 0 0; }
+  .tui-main { grid-column: 2; grid-row: 2; }
+  .tui-side { grid-column: 1; grid-row: 2; border-right: 1px solid #3a4050; }
+  .tui-input { grid-column: 1 / -1; border-top: 1px solid #3a4050; }
+  @media (max-width: 640px) {
+    .tui { grid-template-columns: minmax(0, 1fr); }
+    .tui-main, .tui-side { grid-column: 1; grid-row: auto; }
+    .tui-side { border-right: 0; border-top: 1px solid #3a4050; }
+  }
+  ul { margin: .3rem 0; padding-inline-start: 1.2rem; }
+</style>
+</head>
+<body>
+<h1>طرح رابط خط فرمان YASH</h1>
+<p class="muted">سه طرح روی یک گفتگوی یکسان. YASH رابط گرافیکی ندارد؛ این صفحه فقط تصویری از ترمینال است.</p>
+
+<div class="bar" role="group" aria-label="طرح">
+  <span>طرح</span>
+  <button type="button" data-variant="A">A: خروجی فعلی</button>
+  <button type="button" data-variant="B">B: خطی خواناتر</button>
+  <button type="button" data-variant="C">C: تمام‌صفحه</button>
+</div>
+<div class="bar" role="group" aria-label="صفحه">
+  <span>صفحه</span>
+  <button type="button" data-screen="chat">گفتگو</button>
+  <button type="button" data-screen="log">لاگ</button>
+  <button type="button" data-screen="metrics">متریک</button>
+  <button type="button" data-screen="errors">خطاها</button>
+</div>
+<div class="bar">
+  <label for="mode">ترمینال</label>
+  <select id="mode">
+    <option value="auto">جهت خودکار هر خط</option>
+    <option value="ltr">فقط چپ‌به‌راست</option>
+    <option value="nobidi">بدون bidi (تقریبی)</option>
+  </select>
+</div>
+<p id="modeNote" class="muted"></p>
+
+<div id="term" class="term" role="region" aria-label="خروجی ترمینال" tabindex="0"></div>
+
+<div id="actions" class="bar">
+  <span>پاسخ</span>
+  <button type="button" id="yes">y: اجازه می‌دهم</button>
+  <button type="button" id="no">N: اجازه نمی‌دهم</button>
+  <button type="button" id="reset">از نو</button>
+</div>
+
+<p id="status"></p>
+<ul id="points"></ul>
+
+<script id="data" type="application/json">{"A": {"chat": {"pre": [[["i", "$ yash chat", "cmd"]], [["e", "نشست: s-306fb5f7", ""]], [["e", "کانفیگ: C:\\tools\\yash\\yash.config.json", ""]], [], [["e", "شما> ", ""], ["i", "چه فایل‌هایی در این پوشه هست؟", ""]], [["e", "", ""]], [["e", "> ابزار list_dir {\"path\":\".\"}", ""]], [["e", "  موفق (۱۶ نویسه)", ""]], [["o", "دو فایل در این پوشه هست: `app.js` و `README.md`.", ""]], [["o", "STATUS: DONE", ""]], [["e", "[انجام شد | ۲ گام]", ""]], [], [["e", "شما> ", ""], ["i", "یک فایل notes.md با سه نکته دربارهٔ این پروژه بساز", ""]], [["o", "فایل را می‌سازم.", ""]], [["e", "", ""]], [["e", "> ابزار write_file {\"path\":\"notes.md\",\"content\":\"# نکته‌ها\\n- هارنس تک‌عامل است.\\n- لاگ در SQLite ذخیره می‌شود.\\n- خروج…", ""]], [["e", "", ""]], [["e", "اجازهٔ اجرای write_file با این ورودی را می‌دهید؟", ""]], [["e", "{", ""]], [["e", "  \"path\": \"notes.md\",", ""]], [["e", "  \"content\": \"# نکته‌ها\\n- هارنس تک‌عامل است.\\n- لاگ در SQLite ذخیره می‌شود.\\n- خروجی مدل استریم می‌شود.\\n\"", ""]], [["e", "}", ""]], [["e", "[y/N] ", "ask"]]], "yes": [[["e", "  موفق (۲۷ نویسه)", ""]], [["o", "فایل `notes.md` با سه نکته ساخته شد.", ""]], [["o", "STATUS: DONE", ""]], [["e", "[انجام شد | ۲ گام]", ""]]], "no": [[["e", "  خطا (۴۶ نویسه)", ""]], [["o", "اجازهٔ نوشتن داده نشد؛ فایلی ساخته نشد.", ""]], [["o", "STATUS: BLOCKED اجازهٔ نوشتن داده نشد", ""]], [["e", "[مسدود شد: اجازهٔ نوشتن داده نشد | ۲ گام]", ""]]]}, "log": [[["i", "$ yash sessions", "cmd"]], [["o", "s-306fb5f7  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  scripted  C:\\work\\demo", ""]], [], [["i", "$ yash log s-306fb5f7", "cmd"]], [["o", "۰  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  system/message  تو YASH هستی؛ یک دستیار برنامه‌نویسی تک‌عامل در خط فرمان. - به زبان کاربر پاسخ بده (پیش‌فرض فارسی). …", ""]], [["o", "۱  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  turn/start  ", ""]], [["o", "۲  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  user/message  چه فایل‌هایی در این پوشه هست؟", ""]], [["o", "۳  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  request/header  گام ۱، ۱۸۴۸ نویسه", ""]], [["o", "۴  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  assistant/message   [list_dir]", ""]], [["o", "۵  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  tool/call  list_dir {\"path\":\".\"}", ""]], [["o", "۶  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  tool/result  list_dir موفق: README.md app.js", ""]], [["o", "۷  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  request/header  گام ۲، ۲۰۹۲ نویسه", ""]], [["o", "۸  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  assistant/message  دو فایل در این پوشه هست: `app.js` و `README.md`. STATUS: DONE", ""]], [["o", "۹  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۰  turn/end  انجام شد", ""]], [["o", "۱۰  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۴  turn/start  ", ""]], [["o", "۱۱  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۴  user/message  یک فایل notes.md با سه نکته دربارهٔ این پروژه بساز", ""]], [["o", "۱۲  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۴  request/header  گام ۱، ۲۲۶۷ نویسه", ""]], [["o", "۱۳  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۴  assistant/message  فایل را می‌سازم.  [write_file]", ""]], [["o", "۱۴  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۴  tool/call  write_file {\"path\":\"notes.md\",\"content\":\"# نکته‌ها\\n- هارنس تک‌عامل است.\\n- لاگ در SQLite ذخیره می‌شود.\\n- خروج…", ""]], [["o", "۱۵  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۴  tool/result  write_file موفق: wrote 150 bytes to notes.md", ""]], [["o", "۱۶  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۴  request/header  گام ۲، ۲۶۶۱ نویسه", ""]], [["o", "۱۷  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۴  assistant/message  فایل `notes.md` با سه نکته ساخته شد. STATUS: DONE", ""]], [["o", "۱۸  ۱۴۰۵/۹/۱۷, ۲۱:۱۳:۰۴  turn/end  انجام شد", ""]]], "metrics": [[["i", "$ yash metrics s-306fb5f7", "cmd"]], [["o", "نوبت‌ها: ۲", ""]], [["o", "گام‌ها (درخواست به مدل): ۴", ""]], [["o", "فراخوانی ابزار: ۲", ""]], [["o", "خطای ابزار: ۰", ""]], [["o", "تأییدهای ردشده: ۰", ""]], [["o", "اثرهای نامعلوم: ۰", ""]], [["o", "پاسخ‌های دورریخته: ۰", ""]], [["o", "توکن ورودی: ۱۲۰۲", ""]], [["o", "توکن خروجی: ۵۵", ""]], [["o", "گام‌های بدون گزارش توکن: ۲", ""]], [["o", "تلاش مجدد: ۰", ""]], [["o", "بزرگ‌ترین درخواست (نویسه): ۲۶۶۱", ""]], [["o", "زمان مدل (میلی‌ثانیه): ۴", ""]], [["o", "زمان ابزار (میلی‌ثانیه): ۵۸", ""]], [["o", "زمان کل نوبت‌ها (میلی‌ثانیه): ۶۱۴", ""]], [["o", "میانگین زمان تا اولین توکن (میلی‌ثانیه): ۰", ""]], [["o", "پایان «انجام شد»: ۲", ""]], [["o", "ابزار list_dir: ۱ بار، ۰ خطا، ۳۰ میلی‌ثانیه", ""]], [["o", "ابزار write_file: ۱ بار، ۰ خطا، ۲۸ میلی‌ثانیه", ""]]], "errors": [[["i", "$ yash frobnicate", "cmd"]], [["e", "کاربرد: yash <run \"متن\" | chat | sessions | log <نشست> | metrics <نشست> | config> [--session شناسه] [--json] [--yes] [--script فایل] [--config فایل] [--db مسیر] [--cwd پوشه] [--max-steps عدد]", ""]], [["n", "[exit 1]", "note"]], [], [["i", "$ yash log s-missing", "cmd"]], [["e", "خطا: نشست «s-missing» پیدا نشد.", ""]], [["n", "[exit 1]", "note"]], [], [["i", "$ yash config", "cmd"]], [["e", "خطا: کلید ناشناخته در کانفیگ: «max_stepz».", ""]], [["n", "[exit 1]", "note"]], [], [["i", "$ yash run \"سلام\"", "cmd"]], [["e", "خطا: base_url و model را در yash.config.json کنار هارنس (یا فایل --config) تنظیم کنید یا از --script استفاده کنید.", ""]], [["n", "[exit 1]", "note"]], [], [["i", "$ yash run \"سلام\" --max-steps abc", "cmd"]], [["e", "خطا: مقدار «max_steps» در کانفیگ نامعتبر است؛ باید عدد صحیح مثبت باشد.", ""]], [["n", "[exit 1]", "note"]]]}, "B": {"chat": {"pre": [[["i", "$ yash chat", "cmd"]], [["e", "# نشست s-306fb5f7 | scripted | C:\\work\\demo", "dim"]], [], [["e", "شما> ", ""], ["i", "چه فایل‌هایی در این پوشه هست؟", ""]], [["e", "> ابزار list_dir .", "call"]], [["e", "+ موفق، ۱۶ نویسه، ۳۰ میلی‌ثانیه", "ok"]], [["o", "دو فایل در این پوشه هست: `app.js` و `README.md`.", ""]], [["o", "STATUS: DONE", ""]], [["e", "= انجام شد | ۲ گام | ورودی ۵۱۲، خروجی ۲۴ توکن | ۰٫۳ ثانیه", "ok"]], [], [["e", "شما> ", ""], ["i", "یک فایل notes.md با سه نکته دربارهٔ این پروژه بساز", ""]], [["o", "فایل را می‌سازم.", ""]], [["e", "> ابزار write_file notes.md (حجم ۱۵۰ بایت، ۴ خط)", "call"]], [["e", "| # نکته‌ها", "body"]], [["e", "| - هارنس تک‌عامل است.", "body"]], [["e", "| - لاگ در SQLite ذخیره می‌شود.", "body"]], [["e", "| - خروجی مدل استریم می‌شود.", "body"]], [["e", "? اجرا شود [y/N] ", "ask"]]], "yes": [[["e", "+ موفق، ۲۷ نویسه، ۲۸ میلی‌ثانیه", "ok"]], [["o", "فایل `notes.md` با سه نکته ساخته شد.", ""]], [["o", "STATUS: DONE", ""]], [["e", "= انجام شد | ۲ گام | ورودی ۶۹۰، خروجی ۳۱ توکن | ۰٫۳ ثانیه", "ok"]]], "no": [[["e", "! خطا: approval rejected: write_file was not executed", "err"]], [["o", "اجازهٔ نوشتن داده نشد؛ فایلی ساخته نشد.", ""]], [["o", "STATUS: BLOCKED اجازهٔ نوشتن داده نشد", ""]], [["e", "= مسدود شد: اجازهٔ نوشتن داده نشد | ۲ گام | توکن گزارش نشد | ۰٫۴ ثانیه", "err"]]]}, "log": [[["i", "$ yash log s-306fb5f7", "cmd"]], [["o", "# نشست s-306fb5f7 | scripted | C:\\work\\demo | ۱۴۰۵/۹/۱۷", "dim"]], [["o", " ۰  ۲۱:۱۳:۰۰  ", "dim"], ["o", "system/message     ", ""], ["o", "تو YASH هستی؛ یک دستیار برنامه‌نوی…", ""]], [], [["o", " ۱  ۲۱:۱۳:۰۰  ", "dim"], ["o", "turn/start         ", ""], ["o", "", ""]], [["o", " ۲  ۲۱:۱۳:۰۰  ", "dim"], ["o", "user/message       ", ""], ["o", "چه فایل‌هایی در این پوشه هست؟", ""]], [["o", " ۳  ۲۱:۱۳:۰۰  ", "dim"], ["o", "request/header     ", ""], ["o", "گام ۱، ۱۸۴۸ نویسه", ""]], [["o", " ۴  ۲۱:۱۳:۰۰  ", "dim"], ["o", "assistant/message  ", ""], ["o", "[list_dir]", ""]], [["o", " ۵  ۲۱:۱۳:۰۰  ", "dim"], ["o", "tool/call          ", "call"], ["o", "list_dir {\"path\":\".\"}", ""]], [["o", " ۶  ۲۱:۱۳:۰۰  ", "dim"], ["o", "tool/result        ", "call"], ["o", "list_dir موفق: README.md app.js", ""]], [["o", " ۷  ۲۱:۱۳:۰۰  ", "dim"], ["o", "request/header     ", ""], ["o", "گام ۲، ۲۰۹۲ نویسه", ""]], [["o", " ۸  ۲۱:۱۳:۰۰  ", "dim"], ["o", "assistant/message  ", ""], ["o", "دو فایل در این پوشه هست: `app.js` و `README.md`. STATUS: DONE", ""]], [["o", " ۹  ۲۱:۱۳:۰۰  ", "dim"], ["o", "turn/end           ", "ok"], ["o", "انجام شد", ""]], [], [["o", "۱۰  ۲۱:۱۳:۰۴  ", "dim"], ["o", "turn/start         ", ""], ["o", "", ""]], [["o", "۱۱  ۲۱:۱۳:۰۴  ", "dim"], ["o", "user/message       ", ""], ["o", "یک فایل notes.md با سه نکته دربارهٔ این پروژه بساز", ""]], [["o", "۱۲  ۲۱:۱۳:۰۴  ", "dim"], ["o", "request/header     ", ""], ["o", "گام ۱، ۲۲۶۷ نویسه", ""]], [["o", "۱۳  ۲۱:۱۳:۰۴  ", "dim"], ["o", "assistant/message  ", ""], ["o", "فایل را می‌سازم.  [write_file]", ""]], [["o", "۱۴  ۲۱:۱۳:۰۴  ", "dim"], ["o", "tool/call          ", "call"], ["o", "write_file {\"path\":\"notes.md\",\"content\":\"# نکته‌ها\\n- هارنس تک‌عامل است.\\n- لاگ در SQLite ذخیره می‌شود.\\n- خروج…", ""]], [["o", "۱۵  ۲۱:۱۳:۰۴  ", "dim"], ["o", "tool/result        ", "call"], ["o", "write_file موفق: wrote 150 bytes to notes.md", ""]], [["o", "۱۶  ۲۱:۱۳:۰۴  ", "dim"], ["o", "request/header     ", ""], ["o", "گام ۲، ۲۶۶۱ نویسه", ""]], [["o", "۱۷  ۲۱:۱۳:۰۴  ", "dim"], ["o", "assistant/message  ", ""], ["o", "فایل `notes.md` با سه نکته ساخته شد. STATUS: DONE", ""]], [["o", "۱۸  ۲۱:۱۳:۰۴  ", "dim"], ["o", "turn/end           ", "ok"], ["o", "انجام شد", ""]]], "metrics": [[["i", "$ yash metrics s-306fb5f7", "cmd"]], [["o", "# نشست s-306fb5f7 | scripted", "dim"]], [["o", "پایان نوبت‌ها: انجام شد ۲", ""]], [["o", "حجم کار: ۲ نوبت، ۴ گام، ۲ فراخوانی ابزار", ""]], [["o", "توکن: ورودی ۱۲۰۲، خروجی ۵۵ (۲ گام بدون گزارش)", ""]], [["o", "زمان: کل ۰٫۶ ثانیه، مدل ۴ میلی‌ثانیه، ابزار ۵۸ میلی‌ثانیه، تا اولین توکن ۰ میلی‌ثانیه", ""]], [["o", "درخواست: بزرگ‌ترین ۲۶۶۱ نویسه، ۰ تلاش مجدد، ۰ پاسخ دورریخته", ""]], [["o", "خطاها: ۰ خطای ابزار، ۰ تأیید ردشده، ۰ اثر نامعلوم", ""]], [["o", "ابزار list_dir: ۱ بار، ۰ خطا، ۳۰ میلی‌ثانیه", ""]], [["o", "ابزار write_file: ۱ بار، ۰ خطا، ۲۸ میلی‌ثانیه", ""]]], "errors": [[["i", "$ yash frobnicate", "cmd"]], [["e", "کاربرد: yash <command> [options]", ""]], [["e", "  run \"text\"      یک نوبت اجرا می‌کند", ""]], [["e", "  chat            گفتگوی تعاملی", ""]], [["e", "  sessions        فهرست نشست‌ها", ""]], [["e", "  log <id>        رویدادهای یک نشست", ""]], [["e", "  metrics <id>    متریک‌های یک نشست", ""]], [["e", "  config          کانفیگ مؤثر", ""]], [["e", "گزینه‌ها: --session --json --yes --script --config --db --cwd --max-steps", ""]], [["n", "[exit 1]", "note"]], [], [["i", "$ yash log s-missing", "cmd"]], [["e", "! خطا: نشست «s-missing» پیدا نشد.", "err"]], [["n", "[exit 1]", "note"]], [], [["i", "$ yash config", "cmd"]], [["e", "! خطا: کلید ناشناخته در کانفیگ: «max_stepz».", "err"]], [["n", "[exit 1]", "note"]], [], [["i", "$ yash run \"سلام\"", "cmd"]], [["e", "! خطا: base_url و model را در yash.config.json کنار هارنس (یا فایل --config) تنظیم کنید یا از --script استفاده کنید.", "err"]], [["n", "[exit 1]", "note"]], [], [["i", "$ yash run \"سلام\" --max-steps abc", "cmd"]], [["e", "! خطا: مقدار «max_steps» در کانفیگ نامعتبر است؛ باید عدد صحیح مثبت باشد.", "err"]], [["n", "[exit 1]", "note"]]]}, "C": {"chat": {"pre": [[["e", "شما> ", ""], ["i", "چه فایل‌هایی در این پوشه هست؟", ""]], [["e", "> ابزار list_dir .", "call"]], [["e", "+ موفق، ۱۶ نویسه، ۳۰ میلی‌ثانیه", "ok"]], [["o", "دو فایل در این پوشه هست: `app.js` و `README.md`.", ""]], [["o", "STATUS: DONE", ""]], [["e", "= انجام شد | ۲ گام | ورودی ۵۱۲، خروجی ۲۴ توکن | ۰٫۳ ثانیه", "ok"]], [], [["e", "شما> ", ""], ["i", "یک فایل notes.md با سه نکته دربارهٔ این پروژه بساز", ""]], [["o", "فایل را می‌سازم.", ""]], [["e", "> ابزار write_file notes.md (حجم ۱۵۰ بایت، ۴ خط)", "call"]], [["e", "| # نکته‌ها", "body"]], [["e", "| - هارنس تک‌عامل است.", "body"]], [["e", "| - لاگ در SQLite ذخیره می‌شود.", "body"]], [["e", "| - خروجی مدل استریم می‌شود.", "body"]], [["e", "? اجرا شود [y/N] ", "ask"]]], "yes": [[["e", "+ موفق، ۲۷ نویسه، ۲۸ میلی‌ثانیه", "ok"]], [["o", "فایل `notes.md` با سه نکته ساخته شد.", ""]], [["o", "STATUS: DONE", ""]], [["e", "= انجام شد | ۲ گام | ورودی ۶۹۰، خروجی ۳۱ توکن | ۰٫۳ ثانیه", "ok"]]], "no": [[["e", "! خطا: approval rejected: write_file was not executed", "err"]], [["o", "اجازهٔ نوشتن داده نشد؛ فایلی ساخته نشد.", ""]], [["o", "STATUS: BLOCKED اجازهٔ نوشتن داده نشد", ""]], [["e", "= مسدود شد: اجازهٔ نوشتن داده نشد | ۲ گام | توکن گزارش نشد | ۰٫۴ ثانیه", "err"]]]}, "head": [["e", " YASH | s-306fb5f7 | scripted | C:\\work\\demo", ""]], "input": [["e", "شما> ", ""], ["i", "▏", ""]], "hint": [["e", "کلیدها: Enter ارسال | Ctrl+C لغو نوبت | F2 لاگ | F3 متریک | Ctrl+D خروج", "dim"]], "side": {"pre": [[["e", "نشست", "dim"]], [["e", "شناسه: s-306fb5f7", ""]], [["e", "مدل: scripted", ""]], [], [["e", "تا این لحظه", "dim"]], [["e", "نوبت: ۲", ""]], [["e", "گام: ۳", ""]], [["e", "ابزار: ۲ (۱ منتظر تأیید)", ""]], [["e", "خطای ابزار: ۰", ""]], [["e", "ورودی: ۵۱۲ توکن", ""]], [["e", "خروجی: ۲۴ توکن", ""]], [], [["e", "رویدادها", "dim"]], [["e", "رویداد ۱۱ user/message", ""]], [["e", "رویداد ۱۲ request/header", ""]], [["e", "رویداد ۱۳ assistant/message", ""]], [["e", "رویداد ۱۴ tool/call", ""]]], "yes": [[["e", "نشست", "dim"]], [["e", "شناسه: s-306fb5f7", ""]], [["e", "مدل: scripted", ""]], [], [["e", "تا این لحظه", "dim"]], [["e", "نوبت: ۲", ""]], [["e", "گام: ۴", ""]], [["e", "ابزار: ۲", ""]], [["e", "خطای ابزار: ۰", ""]], [["e", "ورودی: ۱۲۰۲ توکن", ""]], [["e", "خروجی: ۵۵ توکن", ""]], [], [["e", "رویدادها", "dim"]], [["e", "رویداد ۱۵ tool/result", ""]], [["e", "رویداد ۱۶ request/header", ""]], [["e", "رویداد ۱۷ assistant/message", ""]], [["e", "رویداد ۱۸ turn/end", ""]]], "no": [[["e", "نشست", "dim"]], [["e", "شناسه: s-306fb5f7", ""]], [["e", "مدل: scripted", ""]], [], [["e", "تا این لحظه", "dim"]], [["e", "نوبت: ۲", ""]], [["e", "گام: ۴", ""]], [["e", "ابزار: ۲", ""]], [["e", "خطای ابزار: ۱", "err"]], [["e", "ورودی: ۵۱۲ توکن", ""]], [["e", "خروجی: ۲۴ توکن", ""]], [], [["e", "رویدادها", "dim"]], [["e", "رویداد ۱۵ tool/result", ""]], [["e", "رویداد ۱۶ request/header", ""]], [["e", "رویداد ۱۷ assistant/message", ""]], [["e", "رویداد ۱۸ turn/end", ""]]]}}, "modes": {"auto": "ترمینالی که جهت هر خط را از اولین حرف آن تشخیص می‌دهد؛ بهترین حالت ممکن.", "ltr": "ترمینالی که bidi دارد ولی همهٔ خط‌ها را چپ‌به‌راست می‌چیند: واژه‌های فارسی درست‌اند، ترتیب تکه‌های خط آمیخته به‌هم می‌ریزد.", "nobidi": "ترمینال بدون bidi: نویسه‌ها به ترتیب تایپ از چپ چیده می‌شوند. این نما تقریبی است و از ترمینال واقعی گرفته نشده."}, "notes": {"cOther": "در طرح C لاگ و متریک پنل همان صفحه‌اند؛ فرمان‌های غیرتعاملی مثل طرح B می‌مانند.", "A": {"status": "خروجی واقعی کد طرح فعلی. پاسخ‌های مدل از اسکریپت‌اند، نه مدل واقعی، و مسیرها با مسیر نمونه جایگزین شده‌اند. پرسش تأیید و شاخهٔ «N» بازسازی شده‌اند، چون به ترمینال واقعی نیاز دارند.", "points": ["دلیل خطای ابزار دیده نمی‌شود: فقط «خطا (۴۶ نویسه)».", "ورودی ابزار JSON خام است، در ۱۰۰ نویسه بریده می‌شود و در خط آمیخته با فارسی ترتیب تکه‌هایش به‌هم می‌ریزد.", "در پرسش تأیید، محتوای فایل یک خط JSON با \\n است و «[y/N]» در سمت مخالف پرسش می‌افتد.", "رنگ ندارد؛ متن مدل و پیام‌های هارنس از هم جدا نیستند.", "پایان نوبت توکن و زمان ندارد.", "راهنمای فرمان یک خط بسیار بلند است."]}, "B": {"status": "پیشنهاد؛ پیاده نشده. عددها از همان اجرای واقعی‌اند.", "points": ["هر خط هارنس با یک نشانهٔ ASCII و بعد یک واژهٔ فارسی شروع می‌شود، تا فراخوانی ابزار و نتیجه‌اش یک سمت بمانند: # نشست، > ابزار، + موفق، ! خطا، | محتوا، ? پرسش، = پایان نوبت.", "خلاصهٔ ورودی ابزار به‌جای JSON خام؛ متن خطای ابزار نمایش داده می‌شود.", "پرسش تأیید محتوای کامل را خط‌به‌خط نشان می‌دهد.", "پایان نوبت توکن و زمان دارد.", "رنگ فقط وقتی خروجی ترمینال است؛ در pipe همین متن بدون رنگ.", "stdout دست نمی‌خورد: قرارداد --json و pipe حفظ می‌شود.", "حل‌نشده: خط «STATUS: DONE» متن خود مدل است و با خط پایان نوبت تکراری دیده می‌شود.", "حل‌نشده: در خط آمیخته، نشانهٔ پایانی مثل نقطهٔ «list_dir .» به سمت دیگر خط می‌رود."]}, "C": {"status": "پیشنهاد؛ پیاده نشده. طرح اجرایی TUI را عمداً کنار گذاشته است.", "points": ["متریک زنده و رویدادها کنار گفتگو دیده می‌شوند.", "نیاز دارد: صفحهٔ جایگزین، ورودی خام، بازرسم و تغییر اندازه؛ هیچ‌کدام در طرح اجرایی نیست.", "در ترمینال بدون bidi ستون‌ها هم به‌هم می‌ریزند، مگر هارنس خودش bidi را پیاده کند.", "حالت غیرتعاملی (pipe و --json) باید جدا بماند: دو مسیر نمایش."]}}}</script>
+<script>
+const D = JSON.parse(document.getElementById('data').textContent);
+const state = { variant: 'A', screen: 'chat', mode: 'auto', answer: null };
+const $ = (id) => document.getElementById(id);
+const CURSOR = ['i', '\u258f', ''];
+
+function lineEl(segments) {
+  const div = document.createElement('div');
+  div.className = 'ln';
+  div.dir = state.mode === 'auto' ? 'auto' : 'ltr';
+  for (const [stream, text, cls] of segments) {
+    const span = document.createElement('span');
+    span.className = 's-' + stream + (cls ? ' c-' + cls : '');
+    span.textContent = text;
+    div.append(span);
+  }
+  return div;
+}
+
+function chatLines(variant) {
+  const chat = D[variant].chat;
+  const lines = chat.pre.slice();
+  const last = lines.length - 1;
+  if (!state.answer) {
+    lines[last] = [...lines[last], CURSOR];
+    return lines;
+  }
+  lines[last] = [...lines[last], ['i', state.answer === 'yes' ? 'y' : 'n', '']];
+  const next = variant === 'C' ? [] : [[], [['e', '\u0634\u0645\u0627> ', ''], CURSOR]];
+  return [...lines, ...chat[state.answer], ...next];
+}
+
+function box(className, lines) {
+  const div = document.createElement('div');
+  div.className = className;
+  div.append(...lines.map(lineEl));
+  return div;
+}
+
+function render() {
+  const { variant, screen } = state;
+  const fullScreen = variant === 'C' && screen === 'chat';
+  const source = variant === 'C' && !fullScreen ? 'B' : variant;
+  const term = $('term');
+  term.className = 'term m-' + state.mode + (variant === 'A' ? '' : ' colored') + (fullScreen ? ' tui' : '');
+  if (fullScreen) {
+    term.replaceChildren(box('tui-head', [D.C.head]), box('tui-main', chatLines('C')),
+      box('tui-side', D.C.side[state.answer ?? 'pre']), box('tui-input', [D.C.input, D.C.hint]));
+  } else {
+    term.replaceChildren(...(screen === 'chat' ? chatLines(source) : D[source][screen]).map(lineEl));
+  }
+  for (const b of document.querySelectorAll('[data-variant]')) b.setAttribute('aria-pressed', String(b.dataset.variant === variant));
+  for (const b of document.querySelectorAll('[data-screen]')) b.setAttribute('aria-pressed', String(b.dataset.screen === screen));
+  $('actions').hidden = screen !== 'chat';
+  $('yes').hidden = $('no').hidden = Boolean(state.answer);
+  $('reset').hidden = !state.answer;
+  const note = D.notes[variant];
+  $('status').textContent = note.status + (variant === 'C' && !fullScreen ? ' ' + D.notes.cOther : '');
+  $('points').replaceChildren(...note.points.map((p) => Object.assign(document.createElement('li'), { textContent: p })));
+  $('modeNote').textContent = D.modes[state.mode];
+}
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.variant) state.variant = b.dataset.variant;
+  else if (b.dataset.screen) state.screen = b.dataset.screen;
+  else if (b.id === 'yes' || b.id === 'no') state.answer = b.id;
+  else if (b.id === 'reset') state.answer = null;
+  render();
+});
+$('mode').addEventListener('change', (e) => { state.mode = e.target.value; render(); });
+render();
+</script>
+</body>
+</html>
