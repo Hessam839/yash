@@ -28,6 +28,8 @@ npm run typecheck    # tsc --noEmit
 | S2 | `node --test --test-skip-pattern="the CLI selects" tests/provider.test.ts tests/loop.test.ts tests/anthropic.test.ts` | ۱۶ تست، ۰ شکست |
 | P1 | `node --test` و `npx tsc --noEmit` | ۳۴ تست، ۰ شکست؛ exit 0 |
 
+هر فرمان gate از طریق `node scripts/devmetrics.ts run <gate> -- <فرمان>` اجرا می‌شود و بعد از آن `node scripts/devmetrics.ts sync <gate>`. هر واگذاری به زیرعامل با `CARD=<شناسه> KIND=<implement|review|fix>` شروع می‌شود. دلیل و قالب داده در [dev-metrics.md](dev-metrics.md) است.
+
 ## قواعد کد
 
 - `enum`، `namespace` و parameter property ممنوع‌اند، چون Node فقط typeها را حذف می‌کند (`erasableSyntaxOnly`). importها پسوند `.ts` دارند.
