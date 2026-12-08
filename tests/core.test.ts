@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULTS } from '../src/config.ts';
@@ -54,9 +54,12 @@ test('tools: write, read and list stay inside the workspace', async () => {
     // an ENOENT error must not count as containment; a drive path is only absolute on Windows
     if (process.platform === 'win32' || !path.startsWith('C:')) assert.match(r.content, /escapes the workspace/, path);
   }
-  const git = await execute('write_file', '{"path":".git/config","content":"x"}', ctx(cwd));
-  assert.match(git.content, /not allowed/);
-  assert.equal(existsSync(join(cwd, '.git')), false);
+  // Windows opens '.git.', '.git ' and 'name::$DATA' as '.git' / 'name'; GIT~1 is the 8.3 short name of .git
+  for (const path of ['.git/config', '.GIT/config', '.git./config', '.git /config', 'yash.config.json::$DATA', 'YASH.CONFIG.JSON.', 'GIT~1/config']) {
+    const r = await execute('write_file', JSON.stringify({ path, content: 'x' }), ctx(cwd));
+    assert.match(r.content, /not allowed/, path);
+  }
+  assert.deepEqual(readdirSync(cwd), ['پوشه']);
 });
 
 test('tools: limits come from the config, and the config file is write-protected', async () => {
@@ -110,6 +113,12 @@ test('tools: run_shell reports exit code, keeps Persian, caps output, kills on t
   assert.ok((big.meta.stream_chars as number) >= 50000);
   const slow = await execute('run_shell', '{"command":"node -e \\"setTimeout(()=>{},20000)\\""}', { ...ctx(cwd), config: { ...DEFAULTS, shell_timeout_ms: 500 } });
   assert.equal(slow.meta.timed_out, true);
+  const stdin = await execute('run_shell', '{"command":"node -e \\"process.stdin.on(\'end\',()=>console.log(\'eof\')).resume()\\""}', ctx(cwd));
+  assert.match(stdin.content, /eof/); // stdin is closed, so a command that reads it does not wait for the timeout
+  const t0 = Date.now(); // a detached grandchild holding the output pipe must not hang the tool past the timeout
+  const orphan = await execute('run_shell', '{"command":"node -e \\"require(\'child_process\').spawn(process.execPath,[\'-e\',\'setTimeout(()=>{},15000)\'],{detached:true,stdio:\'inherit\'}).unref()\\""}', { ...ctx(cwd), config: { ...DEFAULTS, shell_timeout_ms: 500 } });
+  assert.ok(Date.now() - t0 < 8000, `took ${Date.now() - t0} ms`);
+  assert.equal(typeof orphan.content, 'string');
   process.env.YASH_API_KEY = 'not-for-children';
   const env = await execute('run_shell', '{"command":"node -e \\"console.log(process.env.YASH_API_KEY)\\""}', ctx(cwd));
   assert.match(env.content, /undefined/);

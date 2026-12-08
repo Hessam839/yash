@@ -33,14 +33,17 @@ function shell({ command }: { command: string }, ctx: ToolCtx): Promise<Out> {
   const win = process.platform === 'win32';
   return new Promise((done) => {
     // chcp 65001 makes cmd.exe builtins emit UTF-8 so Persian output survives.
-    const child = spawn(win ? `chcp 65001>nul && ${command}` : command, { cwd: ctx.cwd, shell: true, env: scrubbedEnv(), windowsHide: true, detached: !win });
+    const child = spawn(win ? `chcp 65001>nul && ${command}` : command,
+      { cwd: ctx.cwd, shell: true, env: scrubbedEnv(), windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
     let seen = 0; // chars produced, including those dropped: lets a reviewer tell "not shown" from "not stored"
     let timedOut = false;
     const add = (s: string) => { seen += s.length; if (out.length <= max_output_chars) out += s; };
     child.stdout.setEncoding('utf8').on('data', add);
     child.stderr.setEncoding('utf8').on('data', add);
-    const timer = setTimeout(() => { timedOut = true; killTree(child.pid!); }, shell_timeout_ms);
+    // A grandchild that escaped the kill can hold the pipes open; dropping them lets 'close' fire anyway.
+    const drop = () => { child.stdout.destroy(); child.stderr.destroy(); };
+    const timer = setTimeout(() => { timedOut = true; killTree(child.pid!); setTimeout(drop, 2000).unref(); }, shell_timeout_ms);
     child.on('error', (e) => { clearTimeout(timer); done({ content: String(e), is_error: true }); });
     child.on('close', (code) => {
       clearTimeout(timer);
@@ -69,10 +72,11 @@ const TOOLS: Tool[] = [
     parameters: obj({ path: str('Path relative to the workspace'), content: str('Full new content of the file') }),
     run: ({ path, content }, { cwd }) => {
       const abs = inside(cwd, path);
-      const top = relative(cwd, abs).split(sep)[0].toLowerCase();
+      // Windows ignores trailing dots/spaces and reads 'name:stream' as the file 'name': compare what it would open.
+      const top = relative(cwd, abs).split(sep)[0].toLowerCase().split(':')[0].replace(/[. ]+$/, '');
       // yash.config.json decides where the API key is sent; it is in reach when YASH works on its own repo.
       // ponytail: this guards write_file only; run_shell can still change the file. Upgrade: OS sandbox.
-      if (top === '.git' || top === '.yash' || top === 'yash.config.json') throw new Error(`writing to ${top} is not allowed`);
+      if (top === '.git' || top === '.yash' || top === 'yash.config.json' || /~\d/.test(top)) throw new Error(`writing to ${top} is not allowed`); // ~1: 8.3 short names
       mkdirSync(dirname(abs), { recursive: true });
       writeFileSync(abs, content, 'utf8');
       return { content: `wrote ${Buffer.byteLength(content)} bytes to ${path}` };
@@ -105,7 +109,7 @@ export async function execute(name: string, argsJson: string, ctx: ToolCtx): Pro
   const bad = validate(tool, args);
   if (bad) return fail(`${bad}; nothing was executed`);
   if (tool.needsApproval) {
-    meta.approval = await ctx.approve(name, args).catch(() => 'unavailable'); // a failing approver is a denial
+    meta.approval = await Promise.resolve().then(() => ctx.approve(name, args)).catch(() => 'unavailable'); // a failing approver is a denial
     if (meta.approval !== 'allowed') return fail(`approval ${meta.approval}: ${name} was not executed`);
   }
   try {

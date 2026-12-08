@@ -1,2 +1,5 @@
 {"ts":"2026-12-08T22:12:07.303Z","label":"S1","command":"node --test tests/core.test.ts tests/config.test.ts","exit_code":0,"duration_ms":9113,"tests":11,"pass":11,"fail":0,"error":null}
 {"ts":"2026-12-08T22:12:28.896Z","label":"S1-typecheck","command":"node node_modules/typescript/bin/tsc --noEmit","exit_code":0,"duration_ms":2475,"tests":null,"pass":null,"fail":null,"error":null}
+{"ts":"2026-12-08T22:21:31.931Z","label":"S2","command":"node --test --test-skip-pattern=the CLI selects tests/provider.test.ts tests/loop.test.ts tests/anthropic.test.ts","exit_code":0,"duration_ms":6133,"tests":16,"pass":16,"fail":0,"error":null}
+{"ts":"2026-12-08T22:21:39.531Z","label":"S1-regress","command":"node --test tests/core.test.ts tests/config.test.ts","exit_code":0,"duration_ms":11705,"tests":11,"pass":11,"fail":0,"error":null}
+{"ts":"2026-12-08T22:21:52.713Z","label":"S2-typecheck","command":"node node_modules/typescript/bin/tsc --noEmit","exit_code":0,"duration_ms":2680,"tests":null,"pass":null,"fail":null,"error":null}
