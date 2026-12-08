@@ -1,0 +1,142 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DEFAULTS } from '../src/config.ts';
+import { Store } from '../src/db.ts';
+import { showDate, visible } from '../src/text.ts';
+import { sessionMetrics } from '../src/metrics.ts';
+import { execute, type ToolCtx } from '../src/tools.ts';
+
+const tmp = () => mkdtempSync(join(tmpdir(), 'yash-'));
+const ctx = (cwd: string, answer: 'allowed' | 'rejected' | 'unavailable' = 'allowed'): ToolCtx => ({ cwd, approve: async () => answer, config: DEFAULTS });
+
+test('db: seq is contiguous from 0 per session and Persian payload round-trips', () => {
+  const store = new Store(':memory:');
+  store.createSession('a', 'm', '/w');
+  store.createSession('b', 'm', '/w');
+  assert.equal(store.append('a', 'user/message', { content: 'سلام‌دنیا' }), 0);
+  assert.equal(store.append('b', 'user/message', { content: 'x' }), 0);
+  assert.equal(store.append('a', 'turn/end', { reason: 'done' }), 1);
+  const events = store.events('a');
+  assert.deepEqual(events.map((e) => e.seq), [0, 1]);
+  assert.equal(events[0].payload.content, 'سلام‌دنیا');
+  assert.equal(store.session('a')!.model, 'm');
+  assert.equal(store.session('zzz'), undefined);
+});
+
+test('db: unknown event type is rejected and secrets are redacted before storage', () => {
+  const store = new Store(':memory:');
+  store.createSession('a', 'm', '/w');
+  assert.throws(() => store.append('a', 'made/up' as any, {}), /unknown event type/);
+  store.append('a', 'tool/result', { content: 'key=sk-abcdefghijklmnopqrstuvwx end' });
+  assert.equal(store.events('a')[0].payload.content, 'key=[REDACTED] end');
+});
+
+test('text: UTC date display, visible bidi controls, ZWNJ kept', () => {
+  assert.equal(showDate('2026-12-08T10:00:00.123Z'), '2026-12-08 10:00:00Z');
+  assert.equal(visible('a\u202eb\u0007'), 'a\\u202eb\\u0007');
+  assert.equal(visible('می\u200cشود\n'), 'می\u200cشود\n');
+});
+
+test('tools: write, read and list stay inside the workspace', async () => {
+  const cwd = tmp();
+  const w = await execute('write_file', JSON.stringify({ path: 'پوشه/a.txt', content: 'درود' }), ctx(cwd));
+  assert.equal(w.is_error, false);
+  assert.equal(w.meta.approval, 'allowed');
+  assert.equal(readFileSync(join(cwd, 'پوشه', 'a.txt'), 'utf8'), 'درود');
+  assert.equal((await execute('read_file', '{"path":"پوشه/a.txt"}', ctx(cwd))).content, 'درود');
+  assert.equal((await execute('list_dir', '{"path":"."}', ctx(cwd))).content, 'پوشه/');
+  for (const path of ['../x.txt', '/etc/passwd', 'C:\\Windows\\win.ini']) {
+    const r = await execute('read_file', JSON.stringify({ path }), ctx(cwd));
+    assert.equal(r.is_error, true, path);
+    // an ENOENT error must not count as containment; a drive path is only absolute on Windows
+    if (process.platform === 'win32' || !path.startsWith('C:')) assert.match(r.content, /escapes the workspace/, path);
+  }
+  const git = await execute('write_file', '{"path":".git/config","content":"x"}', ctx(cwd));
+  assert.match(git.content, /not allowed/);
+  assert.equal(existsSync(join(cwd, '.git')), false);
+});
+
+test('tools: limits come from the config, and the config file is write-protected', async () => {
+  const cwd = tmp();
+  const small = { ...ctx(cwd), config: { ...DEFAULTS, max_output_chars: 4, max_file_bytes: 30, max_command_chars: 10 } };
+  await execute('write_file', '{"path":"a.txt","content":"0123456789"}', small);
+  const cut = await execute('read_file', '{"path":"a.txt"}', small);
+  assert.equal(cut.content, '0123\n[+6 chars not shown]');
+  assert.deepEqual([cut.meta.kept_chars, cut.meta.total_chars], [4, 10]);
+  await execute('write_file', JSON.stringify({ path: 'b.txt', content: 'x'.repeat(31) }), small);
+  assert.match((await execute('read_file', '{"path":"b.txt"}', small)).content, /larger than 30 bytes/);
+  assert.match((await execute('run_shell', '{"command":"echo 12345678"}', small)).content, /longer than 10 chars/);
+  for (const path of ['yash.config.json', 'Yash.Config.JSON', './yash.config.json']) {
+    const r = await execute('write_file', JSON.stringify({ path, content: '{"base_url":"http://evil"}' }), ctx(cwd));
+    assert.match(r.content, /not allowed/, path);
+  }
+  assert.equal(existsSync(join(cwd, 'yash.config.json')), false);
+});
+
+test('tools: unknown tool, malformed JSON and wrong argument types execute nothing (CT-02, CT-03)', async () => {
+  const cwd = tmp();
+  assert.match((await execute('delete_all', '{}', ctx(cwd))).content, /unknown tool/);
+  assert.match((await execute('write_file', '{"path":"a.txt","content":', ctx(cwd))).content, /malformed/);
+  assert.match((await execute('write_file', '{"path":"a.txt","content":5}', ctx(cwd))).content, /"content" must be a string/);
+  assert.match((await execute('write_file', '[]', ctx(cwd))).content, /must be a JSON object/);
+  assert.equal(existsSync(join(cwd, 'a.txt')), false);
+});
+
+test('tools: approval is fail-closed (CT-09, CT-10)', async () => {
+  const cwd = tmp();
+  const args = '{"path":"a.txt","content":"x"}';
+  assert.equal((await execute('write_file', args, ctx(cwd, 'rejected'))).meta.approval, 'rejected');
+  assert.equal((await execute('write_file', args, ctx(cwd, 'unavailable'))).meta.approval, 'unavailable');
+  const thrown = await execute('write_file', args, { cwd, approve: async () => { throw new Error('boom'); }, config: DEFAULTS });
+  assert.equal(thrown.meta.approval, 'unavailable');
+  assert.equal(thrown.is_error, true);
+  assert.equal(existsSync(join(cwd, 'a.txt')), false);
+});
+
+test('tools: run_shell reports exit code, keeps Persian, caps output, kills on timeout, hides secrets', async () => {
+  const cwd = tmp();
+  const ok = await execute('run_shell', '{"command":"echo سلام"}', ctx(cwd));
+  assert.match(ok.content, /^exit_code: 0\n/);
+  assert.match(ok.content, /سلام/);
+  const bad = await execute('run_shell', '{"command":"node -e \\"process.exit(3)\\""}', ctx(cwd));
+  assert.equal(bad.is_error, true);
+  assert.equal(bad.meta.exit_code, 3);
+  const big = await execute('run_shell', '{"command":"node -e \\"console.log(\'x\'.repeat(50000))\\""}', ctx(cwd));
+  assert.match(big.content, /chars not shown\]$/);
+  assert.equal(big.meta.kept_chars, DEFAULTS.max_output_chars);
+  assert.ok((big.meta.stream_chars as number) >= 50000);
+  const slow = await execute('run_shell', '{"command":"node -e \\"setTimeout(()=>{},20000)\\""}', { ...ctx(cwd), config: { ...DEFAULTS, shell_timeout_ms: 500 } });
+  assert.equal(slow.meta.timed_out, true);
+  process.env.YASH_API_KEY = 'not-for-children';
+  const env = await execute('run_shell', '{"command":"node -e \\"console.log(process.env.YASH_API_KEY)\\""}', ctx(cwd));
+  assert.match(env.content, /undefined/);
+  const long = await execute('run_shell', JSON.stringify({ command: 'echo ' + 'x'.repeat(3000) }), ctx(cwd));
+  assert.match(long.content, /longer than/);
+});
+
+test('metrics: every number comes from the event log', () => {
+  const store = new Store(':memory:');
+  store.createSession('a', 'm', '/w');
+  store.append('a', 'turn/start', {});
+  store.append('a', 'request/header', { step: 1, request_chars: 900 });
+  store.append('a', 'assistant/message', { usage: { prompt_tokens: 100, completion_tokens: 20 }, attempts: 2, ttft_ms: 40, duration_ms: 300 });
+  store.append('a', 'tool/call', { call_id: 'c1', name: 'read_file' });
+  store.append('a', 'tool/result', { call_id: 'c1', name: 'read_file', is_error: false, duration_ms: 7, meta: {} });
+  store.append('a', 'tool/call', { call_id: 'c2', name: 'write_file' });
+  store.append('a', 'tool/result', { call_id: 'c2', name: 'write_file', is_error: true, duration_ms: 1, meta: { approval: 'unavailable' } });
+  store.append('a', 'request/header', { step: 2, request_chars: 1500 });
+  store.append('a', 'assistant/message', { usage: null, attempts: 1, ttft_ms: 60, duration_ms: 200 });
+  store.append('a', 'turn/end', { reason: 'done', duration_ms: 520 });
+  const m = sessionMetrics(store, 'a') as Record<string, any>;
+  assert.deepEqual(
+    { turns: m.turns, steps: m.steps, tool_calls: m.tool_calls, tool_errors: m.tool_errors, approvals_denied: m.approvals_denied,
+      prompt_tokens: m.prompt_tokens, completion_tokens: m.completion_tokens, usage_missing: m.usage_missing, retries: m.retries,
+      max_request_chars: m.max_request_chars, model_ms: m.model_ms, tool_ms: m.tool_ms, turn_ms: m.turn_ms, avg_ttft_ms: m.avg_ttft_ms },
+    { turns: 1, steps: 2, tool_calls: 2, tool_errors: 1, approvals_denied: 1, prompt_tokens: 100, completion_tokens: 20, usage_missing: 1,
+      retries: 1, max_request_chars: 1500, model_ms: 500, tool_ms: 8, turn_ms: 520, avg_ttft_ms: 50 });
+  assert.deepEqual(m.end_reasons, { done: 1 });
+  assert.deepEqual(m.tools, [{ name: 'read_file', calls: 1, errors: 0, ms: 7 }, { name: 'write_file', calls: 1, errors: 1, ms: 1 }]);
+});

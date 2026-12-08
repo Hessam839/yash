@@ -1,0 +1,27 @@
+// Shared contracts. Types only: Node strips them at load time, so no enums and no parameter properties.
+export type ToolCall = { id: string; name: string; arguments: string };
+export type Message =
+  | { role: 'system' | 'user'; content: string }
+  // native: the provider's own content blocks for this reply (Anthropic thinking + signature). Opaque; sent back unmodified.
+  | { role: 'assistant'; content: string; tool_calls?: ToolCall[]; native?: unknown[] }
+  | { role: 'tool'; tool_call_id: string; content: string; is_error: boolean };
+export type Usage = { prompt_tokens: number; completion_tokens: number };
+export type Completion = {
+  content: string;
+  tool_calls: ToolCall[];
+  finish_reason: string; // normalized: 'stop' | 'tool_calls' | 'length'; anything else is the provider's own value
+  usage: Usage | null; // null = the provider did not report usage; never estimated
+  attempts: number;
+  ttft_ms: number | null;
+  native?: unknown[];
+};
+export type ToolSchema = {
+  name: string;
+  description: string;
+  parameters: { type: 'object'; properties: Record<string, { type: string; description: string }>; required: string[] };
+};
+export interface Provider {
+  model: string;
+  api: string; // 'openai' | 'anthropic' | 'scripted'; logged with every request
+  complete(messages: Message[], tools: ToolSchema[], onDelta: (text: string) => void, signal?: AbortSignal): Promise<Completion>;
+}
