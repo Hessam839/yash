@@ -1,0 +1,74 @@
+# YASH — Yet Another Simple Harness
+
+A simple single-agent command-line harness (TypeScript + SQLite) for testing the results of harness-engineering research.
+
+YASH یک هارنس تک‌عامل خط فرمان است: حلقهٔ «مدل، ابزار، نتیجه» با خروجی استریم، لاگ کامل رویدادها در SQLite و متریک دقیق. هدفش اجرای عملی یافته‌های پژوهش مهندسی هارنس و برگرداندن عددهای اندازه‌گیری‌شده به همان پژوهش است.
+
+## وضعیت
+
+**کد هارنس هنوز در این مخزن نیست.** آنچه اکنون هست:
+
+- ساختار مخزن، `package.json`، `tsconfig.json` و مستندات.
+- طرح اجرایی کامل در [`.hermes/plans/2026-12-08_184225-yash-harness.md`](.hermes/plans/2026-12-08_184225-yash-harness.md): کد کامل هر فایل، ۳۴ تست و board با ۲۹ کارت.
+
+کد همان طرح یک بار در یک پوشهٔ موقت ساخته و اجرا شده است (Windows 10، Node v26.7.0): ۳۴ از ۳۴ تست سبز و `tsc --noEmit` بدون خطا. هیچ درخواستی به provider واقعی فرستاده نشده است؛ هر دو پروتکل فقط با سرور محلی درون تست آزموده شده‌اند.
+
+## طراحی در یک نگاه
+
+- **یک فرایند، بدون وابستگی runtime.** Node ≥ 24 فایل `.ts` را مستقیم اجرا می‌کند و SQLite داخلی دارد؛ build وجود ندارد.
+- **لاگ تنها منبع حقیقت است.** هر رویداد یک ردیف در جدول append-only است. تاریخچهٔ گفتگو، ادامهٔ نشست و متریک‌ها همه از همان جدول ساخته می‌شوند.
+- **دو پروتکل provider:** OpenAI Chat Completions و Anthropic Messages، هر دو با استریم و tool calling.
+- **چهار ابزار:** `read_file`، `list_dir`، `write_file`، `run_shell`. دو ابزار آخر تأیید می‌خواهند.
+- **قابل آزمون توسط عامل دیگر:** با `--script` پاسخ‌های مدل از فایل JSON خوانده می‌شود و بقیهٔ هارنس واقعی اجرا می‌شود؛ خروجی `--json` و کد خروج قرارداد ثابت دارند.
+- **فارسی:** prompt سیستم، پیام‌ها، رقم و تاریخ جلالی در نمایش. ذخیره‌سازی ISO-8601 و رقم لاتین است.
+- **همهٔ تنظیم‌ها در یک فایل کانفیگ** و ثبت‌شده در لاگ هر نوبت.
+
+## ساختار مخزن
+
+```text
+.
+├── README.md
+├── IDEA.md                 ایدهٔ اولیه
+├── package.json            اسکریپت‌های test / typecheck / yash
+├── tsconfig.json           فقط typecheck؛ خروجی ساخته نمی‌شود
+├── docs/
+│   ├── architecture.md     اجزا، جریان یک نوبت، قاعده‌های طراحی، مرز امنیتی
+│   ├── reference.md        CLI، کانفیگ، ابزارها، رویدادها، متریک‌ها
+│   └── development.md      روش کار، gateها، قواعد کد، بازخورد به پژوهش
+├── src/                    کد هارنس (فاز ۱؛ فعلاً خالی)
+├── tests/                  تست‌ها (فاز ۱؛ فعلاً خالی)
+├── examples/               اسکریپت نمونه برای اجرای بدون مدل (فعلاً خالی)
+└── .hermes/plans/          طرح اجرایی و board
+```
+
+## استفاده (پس از پیاده‌سازی فاز ۱)
+
+بدون مدل و بدون شبکه:
+
+```bash
+node --test
+node src/cli.ts run "یک فایل سلام بساز" --script examples/demo.script.json --yes --cwd <پوشهٔ خالی>
+```
+
+با مدل واقعی، یک فایل `yash.config.json` کنار هارنس (همین پوشه) بسازید:
+
+```json
+{ "api": "anthropic", "base_url": "https://host/v1", "model": "..." }
+```
+
+```bash
+export YASH_API_KEY=...
+node src/cli.ts chat
+```
+
+`yash.config.json` در `.gitignore` است و کلید API فقط از متغیر محیطی خوانده می‌شود. جزئیات در [docs/reference.md](docs/reference.md).
+
+## هشدار امنیتی
+
+YASH sandbox ندارد. ابزار `run_shell` فرمان را با دسترسی کامل کاربر اجرا می‌کند و گزینهٔ `--yes` یعنی اجرای هر فرمان بدون پرسش. با `--yes` فقط در یک پوشهٔ دورریختنی اجرا کنید. محدودیت‌های دیگر در [docs/architecture.md](docs/architecture.md#مرز-امنیتی) آمده است.
+
+## مستندات
+
+- [معماری](docs/architecture.md)
+- [مرجع](docs/reference.md)
+- [توسعه و پژوهش](docs/development.md)
