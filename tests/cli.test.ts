@@ -1,0 +1,137 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Store } from '../src/db.ts';
+import type { ScriptStep } from '../src/provider.ts';
+
+const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts');
+const WRITE: ScriptStep = { tool_calls: [{ name: 'write_file', arguments: { path: 'سلام.txt', content: 'درود' } }] };
+
+function workspace(steps: ScriptStep[]) {
+  const cwd = mkdtempSync(join(tmpdir(), 'yash-cli-'));
+  const script = join(cwd, 'script.json');
+  const config = join(cwd, 'yash.config.json');
+  writeFileSync(script, JSON.stringify(steps));
+  writeFileSync(config, '{}');
+  const yash = (...args: string[]) => {
+    const env: NodeJS.ProcessEnv = { ...process.env, NODE_NO_WARNINGS: '1' };
+    delete env.YASH_API_KEY;
+    const r = spawnSync(process.execPath, [CLI, '--config', config, ...args, '--cwd', cwd], { encoding: 'utf8', env, timeout: 60_000 });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  };
+  return { cwd, script, config, yash };
+}
+
+test('cli: scripted run with --json and --yes writes the file; metrics come back as JSON', () => {
+  const w = workspace([WRITE, { content: 'ساخته شد.\nSTATUS: DONE', usage: { prompt_tokens: 30, completion_tokens: 9 } }]);
+  const run = w.yash('run', 'فایل بساز', '--script', w.script, '--json', '--yes');
+  assert.equal(run.code, 0, run.err);
+  const result = JSON.parse(run.out);
+  assert.deepEqual({ reason: result.reason, steps: result.steps }, { reason: 'done', steps: 2 });
+  assert.equal(readFileSync(join(w.cwd, 'سلام.txt'), 'utf8'), 'درود');
+  assert.equal(existsSync(join(w.cwd, '.yash', 'yash.db')), true);
+  const m = JSON.parse(w.yash('metrics', result.session_id, '--json').out);
+  assert.deepEqual({ turns: m.turns, steps: m.steps, tool_calls: m.tool_calls, tool_errors: m.tool_errors, prompt_tokens: m.prompt_tokens, usage_missing: m.usage_missing },
+    { turns: 1, steps: 2, tool_calls: 1, tool_errors: 0, prompt_tokens: 30, usage_missing: 1 });
+  assert.deepEqual(m.end_reasons, { done: 1 });
+});
+
+test('cli: without --yes and without a terminal, a write is denied and the exit code is 2', () => {
+  const w = workspace([WRITE, { content: 'STATUS: BLOCKED اجازه داده نشد' }]);
+  const run = w.yash('run', 'فایل بساز', '--script', w.script, '--json');
+  assert.equal(run.code, 2);
+  const result = JSON.parse(run.out);
+  assert.deepEqual({ reason: result.reason, detail: result.detail }, { reason: 'blocked', detail: 'اجازه داده نشد' });
+  assert.equal(existsSync(join(w.cwd, 'سلام.txt')), false);
+  assert.equal(JSON.parse(w.yash('metrics', result.session_id, '--json').out).approvals_denied, 1);
+});
+
+test('cli: human mode streams model text (Persian data included) to stdout and prints English log, metrics and sessions', () => {
+  const w = workspace([{ tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] }, { content: 'پوشه یک فایل دارد.\nSTATUS: DONE' }]);
+  const run = w.yash('run', 'چه فایل‌هایی هست؟', '--script', w.script);
+  assert.equal(run.code, 0, run.err);
+  assert.equal(run.out, 'پوشه یک فایل دارد.\nSTATUS: DONE\n');
+  assert.match(run.err, /> tool list_dir/);
+  assert.match(run.err, /\[done \| 2 steps\]/);
+  const id = /session: (s-[0-9a-f]{8})/.exec(run.err)![1];
+  const log = w.yash('log', id).out;
+  assert.match(log, /^0 {2}\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ {2}system\/message/);
+  assert.match(log, /tool\/result {2}list_dir ok: \.yash\/ script\.json yash\.config\.json/);
+  assert.match(w.yash('metrics', id).out, /steps \(model requests\): 2\n/);
+  assert.match(w.yash('sessions').out, new RegExp(`^${id} `));
+  assert.equal(JSON.parse(w.yash('log', id, '--json').out)[0].type, 'system/message');
+});
+
+test('cli: --session continues a session and repairs an interrupted turn first', () => {
+  const w = workspace([{ content: 'STATUS: DONE' }]);
+  const first = JSON.parse(w.yash('run', 'یک', '--script', w.script, '--json').out);
+  const store = new Store(join(w.cwd, '.yash', 'yash.db'));
+  store.append(first.session_id, 'turn/start', {});
+  store.append(first.session_id, 'assistant/message', { content: '', tool_calls: [{ id: 'c9', name: 'run_shell', arguments: '{"command":"x"}' }] });
+  store.append(first.session_id, 'tool/call', { call_id: 'c9', name: 'run_shell', arguments: '{"command":"x"}' });
+  store.close();
+
+  const second = w.yash('run', 'دو', '--script', w.script, '--json', '--session', first.session_id);
+  assert.equal(second.code, 0, second.err);
+  assert.match(second.err, /warning: the previous turn was unfinished/);
+  assert.equal(JSON.parse(second.out).session_id, first.session_id);
+  const m = JSON.parse(w.yash('metrics', first.session_id, '--json').out);
+  assert.deepEqual({ turns: m.turns, unknown_effects: m.unknown_effects }, { turns: 3, unknown_effects: 1 });
+  assert.deepEqual(m.end_reasons, { done: 2, interrupted: 1 });
+});
+
+test('cli: settings come from the config file; a later --config replaces it and --max-steps wins over both', () => {
+  const w = workspace([{ tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] }, { content: 'STATUS: DONE' }]);
+  assert.equal(JSON.parse(w.yash('config').out).max_steps, 25);
+  assert.equal(existsSync(join(w.cwd, '.yash')), false); // printing the config creates no database
+
+  writeFileSync(w.config, JSON.stringify({ max_steps: 1, model: 'مدل' }));
+  assert.deepEqual(JSON.parse(w.yash('config', '--max-steps', '9').out), { ...JSON.parse(w.yash('config').out), max_steps: 9 });
+  const limited = w.yash('run', 'x', '--script', w.script, '--json');
+  assert.equal(limited.code, 2);
+  const result = JSON.parse(limited.out);
+  assert.deepEqual({ reason: result.reason, steps: result.steps }, { reason: 'max_steps', steps: 1 });
+  const turnStart = JSON.parse(w.yash('log', result.session_id, '--json').out).find((e: any) => e.type === 'turn/start');
+  assert.deepEqual([turnStart.payload.config.max_steps, turnStart.payload.config.model], [1, 'مدل']);
+  assert.match(w.yash('run', 'x', '--script', w.script).err, /config: .*yash\.config\.json/);
+
+  assert.equal(JSON.parse(w.yash('run', 'x', '--script', w.script, '--json', '--max-steps', '5').out).reason, 'done');
+  const other = join(w.cwd, 'other.json');
+  writeFileSync(other, '{"max_steps": 2}');
+  assert.deepEqual([JSON.parse(w.yash('config', '--config', other).out).max_steps, JSON.parse(w.yash('config', '--config', other).out).model], [2, '']);
+
+  // The workspace's own yash.config.json is untrusted content and is never loaded automatically.
+  writeFileSync(w.config, '{"max_steps": 77777, "base_url": "http://evil.example/v1"}');
+  const auto = spawnSync(process.execPath, [CLI, 'config', '--cwd', w.cwd], { encoding: 'utf8', env: { ...process.env, NODE_NO_WARNINGS: '1' } });
+  assert.equal(auto.status, 0, auto.stderr);
+  assert.deepEqual([JSON.parse(auto.stdout).max_steps === 77777, auto.stdout.includes('evil.example')], [false, false]);
+
+  writeFileSync(w.config, '{"max_stepz": 1}');
+  for (const args of [['config'], ['sessions'], ['run', 'x', '--script', w.script]]) {
+    const bad = w.yash(...args);
+    assert.deepEqual([bad.code, bad.out], [1, ''], args.join(' '));
+    assert.match(bad.err, /unknown config key "max_stepz"/);
+  }
+  writeFileSync(w.config, '{"base_url": "http://127.0.0.1:9/v1", "model": "m"}');
+  assert.match(w.yash('run', 'x').err, /YASH_API_KEY is not set/);
+  assert.match(w.yash('config', '--max-steps', 'abc').err, /invalid value for "max_steps"/);
+});
+
+test('cli: bad input fails with exit code 1 and a message on stderr', () => {
+  const w = workspace([]);
+  for (const [args, pattern] of [
+    [['run', 'x'], /set base_url and model in yash\.config\.json next to the harness/],
+    [['frobnicate'], /usage: yash/],
+    [[], /usage: yash/],
+    [['log', 's-missing'], /session "s-missing" not found/],
+    [['run', 'x', '--script', w.script, '--session', 's-missing'], /not found/],
+  ] as const) {
+    const r = w.yash(...args);
+    assert.equal(r.code, 1, args.join(' '));
+    assert.equal(r.out, '');
+    assert.match(r.err, pattern);
+  }
+});

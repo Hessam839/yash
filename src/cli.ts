@@ -1,0 +1,162 @@
+#!/usr/bin/env node
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface, type Interface } from 'node:readline/promises';
+import { parseArgs } from 'node:util';
+import { anthropic } from './anthropic.ts';
+import { loadConfig, type Config } from './config.ts';
+import { Store } from './db.ts';
+import { METRIC_LABELS, REASONS, T, showDate, visible } from './text.ts';
+import { recover, runTurn, startSession } from './loop.ts';
+import { sessionMetrics } from './metrics.ts';
+import { openai } from './openai.ts';
+import { HttpProvider, ScriptedProvider, type Wire } from './provider.ts';
+import type { Approval } from './tools.ts';
+import type { Provider } from './types.ts';
+
+const WIRES: Record<string, Wire> = { openai, anthropic };
+
+const { values: flag, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    session: { type: 'string' }, db: { type: 'string' }, cwd: { type: 'string' }, script: { type: 'string' }, config: { type: 'string' },
+    'max-steps': { type: 'string' }, json: { type: 'boolean', default: false }, yes: { type: 'boolean', default: false },
+  },
+});
+const [command, argument] = positionals;
+
+function fail(message: string): never {
+  process.stderr.write(message + '\n');
+  process.exit(1);
+}
+const print = (s: string) => process.stdout.write(s + '\n');
+const short = (s: string) => { const v = visible(s).replace(/\n/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
+
+if (!['run', 'chat', 'sessions', 'log', 'metrics', 'config'].includes(command ?? '')) fail(T.usage);
+
+const cwd = resolve(flag.cwd ?? process.cwd());
+
+// Precedence: flag > config file > default. The default file sits next to the harness, never in the workspace:
+// a workspace is untrusted content, and base_url decides where the API key is sent.
+const harnessConfig = join(import.meta.dirname, '..', 'yash.config.json');
+const configPath = flag.config ? resolve(flag.config) : existsSync(harnessConfig) ? harnessConfig : undefined;
+let config: Config;
+try {
+  config = loadConfig(configPath, flag['max-steps'] === undefined ? {} : { max_steps: Number(flag['max-steps']) });
+} catch (e) {
+  fail((e as Error).message);
+}
+if (!Object.hasOwn(WIRES, config.api)) fail(T.configBadValue('api', Object.keys(WIRES).join(' | ')));
+
+function openStore(): Store {
+  const dbPath = resolve(flag.db ?? join(cwd, '.yash', 'yash.db'));
+  mkdirSync(dirname(dbPath), { recursive: true });
+  return new Store(dbPath);
+}
+const store = command === 'config' ? null : openStore(); // printing the config creates no database
+
+function makeProvider(): Provider {
+  if (flag.script) return new ScriptedProvider(JSON.parse(readFileSync(flag.script, 'utf8')));
+  if (!config.base_url || !config.model) fail(T.noConfig);
+  const apiKey = process.env.YASH_API_KEY;
+  if (!apiKey) fail(T.noKey);
+  return new HttpProvider(WIRES[config.api], config, apiKey);
+}
+
+function summary(type: string, p: any): string {
+  if (type === 'tool/call') return `${p.name} ${short(p.arguments)}`;
+  if (type === 'tool/result') return `${p.name} ${p.is_error ? 'error' : 'ok'}: ${short(p.content)}`;
+  if (type === 'turn/end') return `${REASONS[p.reason] ?? p.reason}${p.detail ? ': ' + p.detail : ''}`;
+  if (type === 'request/header') return `step ${p.step}, ${p.request_chars} chars`;
+  if (type === 'assistant/message' || type === 'assistant/attempt') return short(p.content) + (p.tool_calls.length ? ` [${p.tool_calls.map((c: any) => c.name).join(', ')}]` : '');
+  return short(p.content ?? '');
+}
+
+if (!store) {
+  print(JSON.stringify(config, null, 2));
+} else if (command === 'sessions') {
+  const rows = store.sessions();
+  if (flag.json) print(JSON.stringify(rows));
+  else for (const s of rows) print(`${s.id}  ${showDate(s.created_at)}  ${s.model}  ${s.cwd}`);
+} else if (command === 'log' || command === 'metrics') {
+  if (!argument || !store.session(argument)) fail(T.noSession(argument ?? ''));
+  if (command === 'log') {
+    const events = store.events(argument);
+    if (flag.json) print(JSON.stringify(events));
+    else for (const e of events) print(`${e.seq}  ${showDate(e.ts)}  ${e.type}  ${summary(e.type, e.payload)}`);
+  } else {
+    const m = sessionMetrics(store, argument) as Record<string, any>;
+    if (flag.json) print(JSON.stringify(m));
+    else {
+      for (const [key, label] of Object.entries(METRIC_LABELS)) print(`${label}: ${m[key] === null ? '-' : m[key]}`);
+      for (const [reason, n] of Object.entries(m.end_reasons)) print(`ended "${REASONS[reason] ?? reason}": ${n}`);
+      for (const t of m.tools) print(`tool ${t.name}: ${t.calls} calls, ${t.errors} errors, ${t.ms} ms`);
+    }
+  }
+} else {
+  const provider = makeProvider();
+  let sessionId = flag.session;
+  let sessionCwd = cwd;
+  if (sessionId) {
+    const existing = store.session(sessionId);
+    if (!existing) fail(T.noSession(sessionId));
+    sessionCwd = existing.cwd; // a session keeps the workspace it was created with
+    if (recover(store, sessionId)) process.stderr.write(T.recovered + '\n');
+  } else {
+    sessionId = startSession(store, provider.model, cwd);
+  }
+
+  const banner = T.session(sessionId) + (configPath ? '\n' + T.configFrom(configPath) : '') + '\n';
+  let rl: Interface | undefined;
+  let controller = new AbortController();
+  let busy = false;
+  const interrupt = () => { if (busy) controller.abort(); else process.exit(130); };
+  process.on('SIGINT', interrupt);
+
+  // Fail-closed: no --yes and nobody at the keyboard means the tool does not run.
+  const approve = async (tool: string, args: Record<string, unknown>): Promise<Approval> => {
+    if (flag.yes) return 'allowed';
+    if (!process.stdin.isTTY) return 'unavailable';
+    rl ??= createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
+    const answer = await rl.question(T.approve(tool, visible(JSON.stringify(args, null, 2))));
+    return answer.trim().toLowerCase() === 'y' ? 'allowed' : 'rejected';
+  };
+
+  const turn = async (input: string) => {
+    controller = new AbortController();
+    busy = true;
+    const result = await runTurn({
+      store, provider, sessionId: sessionId!, cwd: sessionCwd, approve, config, signal: controller.signal,
+      onDelta: flag.json ? undefined : (t) => process.stdout.write(t),
+      onEvent: flag.json ? undefined : (type, p) => {
+        if (type === 'tool/call') process.stderr.write(T.toolCall(p.name, short(p.arguments)) + '\n');
+        if (type === 'tool/result') process.stderr.write(T.toolResult(!p.is_error, p.content.length) + '\n');
+      },
+    }, input);
+    busy = false;
+    if (flag.json) print(JSON.stringify({ session_id: sessionId, ...result }));
+    else {
+      process.stdout.write('\n');
+      process.stderr.write(T.turnEnd(result.reason, result.detail, result.steps) + '\n');
+    }
+    return result;
+  };
+
+  if (command === 'run') {
+    if (!argument) fail(T.usage);
+    if (!flag.json) process.stderr.write(banner);
+    const result = await turn(argument);
+    rl?.close();
+    process.exitCode = result.reason === 'done' ? 0 : 2;
+  } else {
+    process.stderr.write(banner);
+    rl = createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
+    for (;;) {
+      const line = (await rl.question(T.prompt).catch(() => '/exit')).trim();
+      if (line === '/exit') break;
+      if (line) await turn(line);
+    }
+    rl.close();
+  }
+}
+store?.close();
