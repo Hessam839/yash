@@ -6,7 +6,7 @@ YASH یک هارنس تک‌عامل خط فرمان است: حلقهٔ «مدل
 
 ## وضعیت
 
-**فاز ۱ پیاده‌سازی شده است** (Windows 10، Node v26.7.0): ۴۲ از ۴۲ تست سبز، `tsc --noEmit` بدون خطا، و دودآزمایی گفتگوی تمام‌صفحه در Windows Terminal انجام شده است.
+**فاز ۱ پیاده‌سازی شده است** (Windows 10، Node v26.7.0): ۴۳ از ۴۳ تست سبز، `tsc --noEmit` بدون خطا، و دودآزمایی گفتگوی تمام‌صفحه در Windows Terminal انجام شده است.
 
 - کد در `src/`، تست‌ها در `tests/`، قرارداد آزمون برای عامل دیگر در [`AGENTS.md`](AGENTS.md).
 - طرح اجرایی در [`.hermes/plans/2026-12-08_184225-yash-harness.md`](.hermes/plans/2026-12-08_184225-yash-harness.md): کد هر فایل، board با 34 کارت، و یافته‌های بازبینی امنیتی (بخش ۱۰).
@@ -44,25 +44,34 @@ YASH یک هارنس تک‌عامل خط فرمان است: حلقهٔ «مدل
 └── .hermes/plans/          طرح اجرایی و board
 ```
 
-## استفاده (پس از پیاده‌سازی فاز ۱)
+## استفاده
 
-بدون مدل و بدون شبکه:
+یک بار نصب (فرمان `yash` روی سیستم ثبت می‌شود؛ build ندارد):
 
 ```bash
-node --test
-node src/cli.ts run "یک فایل سلام بساز" --script examples/demo.script.json --yes --cwd <پوشهٔ خالی>
+cd "G:/AI Project/YetAnothersimpleHarness"
+npm install      # فقط برای typecheck و تست
+npm link         # فرمان yash
 ```
 
-با مدل واقعی، یک فایل `yash.config.json` کنار هارنس (همین پوشه) بسازید:
+یک فایل `yash.config.json` کنار هارنس (همین پوشه) بسازید و کلید را در متغیر محیطی `YASH_API_KEY` بگذارید:
 
 ```json
-{ "api": "anthropic", "base_url": "https://host/v1", "model": "..." }
+{ "api": "openai", "base_url": "https://host/v1", "model": "..." }
 ```
 
+بعد در هر پوشه‌ای:
+
 ```bash
-export YASH_API_KEY=...
-node src/cli.ts chat
+yash                          # گفتگوی تمام‌صفحه در پوشهٔ جاری؛ خروج با /exit
+yash "یک فایل سلام بساز"       # یک کار، بعد خروج
+yash sessions                 # نشست‌های این پوشه
+yash log                      # رویدادهای آخرین نشست (یا yash log <session>)
+yash metrics                  # متریک آخرین نشست
+yash --help
 ```
+
+بدون مدل و بدون شبکه: `yash "x" --script examples/demo.script.json --yes`.
 
 `yash.config.json` در `.gitignore` است و کلید API فقط از متغیر محیطی خوانده می‌شود. جزئیات در [docs/reference.md](docs/reference.md).
 

@@ -27,7 +27,7 @@ npm run typecheck    # tsc --noEmit
 | S1 | `node --test tests/core.test.ts tests/config.test.ts` | ۱۱ تست، ۰ شکست |
 | S2 | `node --test --test-skip-pattern="the CLI selects" tests/provider.test.ts tests/loop.test.ts tests/anthropic.test.ts` | ۱۶ تست، ۰ شکست |
 | S3 | شش فایل تست غیر از `tests/tui.test.ts` | ۳۶ تست، ۰ شکست |
-| P1 | `node --test` و `npx tsc --noEmit` | ۴۲ تست، ۰ شکست؛ exit 0 |
+| P1 | `node --test` و `npx tsc --noEmit` | ۴۳ تست، ۰ شکست؛ exit 0 |
 
 هر فرمان gate از طریق `node scripts/devmetrics.ts run <gate> -- <فرمان>` اجرا می‌شود و بعد از آن `node scripts/devmetrics.ts sync <gate>`. هر واگذاری به زیرعامل با `CARD=<شناسه> KIND=<implement|review|fix>` شروع می‌شود. دلیل و قالب داده در [dev-metrics.md](dev-metrics.md) است.
 

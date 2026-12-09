@@ -25,6 +25,7 @@ function fail(message: string): never {
 const OPTIONS = {
   session: { type: 'string' }, db: { type: 'string' }, cwd: { type: 'string' }, script: { type: 'string' }, config: { type: 'string' },
   'max-steps': { type: 'string' }, json: { type: 'boolean', default: false }, yes: { type: 'boolean', default: false },
+  help: { type: 'boolean', short: 'h', default: false },
 } as const;
 let args;
 try {
@@ -33,11 +34,18 @@ try {
   fail(T.usage); // an unknown flag is a usage error, not a stack trace
 }
 const { values: flag, positionals } = args;
-const [command, argument] = positionals;
+if (flag.help) {
+  process.stdout.write(T.usage + '\n');
+  process.exit(0);
+}
+// Short forms: `yash` is chat; `yash "some task"` is run. A task that is exactly a command word needs `yash run "..."`.
+const COMMANDS = ['run', 'chat', 'sessions', 'log', 'metrics', 'config'];
+const short_form = positionals.length === 0 ? ['chat'] : COMMANDS.includes(positionals[0]) ? positionals : ['run', positionals.join(' ')];
+const [command, argument] = short_form;
 const print = (s: string) => process.stdout.write(s + '\n');
 const short = (s: string) => { const v = visible(s).replace(/\n/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
 
-if (!['run', 'chat', 'sessions', 'log', 'metrics', 'config'].includes(command ?? '') || (command === 'run' && !argument)) fail(T.usage);
+if (command === 'run' && !argument) fail(T.usage);
 
 const cwd = resolve(flag.cwd ?? process.cwd());
 
@@ -85,13 +93,15 @@ if (!store) {
   // the database lives in the workspace, so everything read back from it is untrusted text
   else for (const s of rows) print(visible(`${s.id}  ${showDate(s.created_at)}  ${s.model}  ${s.cwd}`));
 } else if (command === 'log' || command === 'metrics') {
-  if (!argument || !store.session(argument)) fail(T.noSession(visible(argument ?? '')));
+  const id = argument ?? store.sessions().at(-1)?.id; // no id: the latest session of this workspace
+  if (!id) fail(T.noSessions);
+  if (!store.session(id)) fail(T.noSession(visible(id)));
   if (command === 'log') {
-    const events = store.events(argument);
+    const events = store.events(id);
     if (flag.json) print(JSON.stringify(events));
     else for (const e of events) print(`${e.seq}  ${showDate(e.ts)}  ${visible(e.type)}  ${summary(e.type, e.payload)}`);
   } else {
-    const m = sessionMetrics(store, argument) as Record<string, any>;
+    const m = sessionMetrics(store, id) as Record<string, any>;
     if (flag.json) print(JSON.stringify(m));
     else {
       for (const [key, label] of Object.entries(METRIC_LABELS)) print(`${label}: ${m[key] === null ? '-' : m[key]}`);
@@ -161,8 +171,10 @@ if (!store) {
   } else {
     process.stderr.write(banner);
     rl = createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
+    // At end of input rl.question never settles (Node exits 13 with "unsettled top-level await"); 'close' ends the loop instead.
+    const closed = new Promise<string>((r) => rl!.once('close', () => r('/exit')));
     for (;;) {
-      const line = (await rl.question(T.prompt).catch(() => '/exit')).trim();
+      const line = (await Promise.race([rl.question(T.prompt).catch(() => '/exit'), closed])).trim();
       if (line === '/exit') break;
       if (line) await turn(line);
     }

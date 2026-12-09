@@ -76,7 +76,7 @@ node src/cli.ts config                                      # کانفیگ مؤ�
 
 ```bash
 export YASH_API_KEY=...
-node src/cli.ts chat          # تعاملی؛ خروج با /exit
+node src/cli.ts chat          # تعاملی؛ خروج با /exit (برای انسان: yash، بعد از npm link)
 ```
 
 - `openai`: `POST {base}/chat/completions` (Chat Completions) با `Authorization: Bearer`. Responses API پشتیبانی نمی‌شود.
@@ -89,7 +89,7 @@ node src/cli.ts chat          # تعاملی؛ خروج با /exit
 
 - Node ≥ 24. فایل‌های `.ts` مستقیم اجرا می‌شوند؛ build وجود ندارد. `enum`، `namespace` و parameter property ممنوع (`erasableSyntaxOnly`). importها با پسوند `.ts`.
 - وابستگی runtime اضافه نکن.
-- تست: `node --test` (۴۲ تست، حدود یک دقیقه). تست‌ها دسته‌ای اجرا می‌شوند: یک بار در پایان هر sprint، نه بعد از هر ویرایش.
+- تست: `node --test` (۴۳ تست، حدود یک دقیقه). تست‌ها دسته‌ای اجرا می‌شوند: یک بار در پایان هر sprint، نه بعد از هر ویرایش.
 - پروتکل تازه = یک فایل تازه که `Wire` را از `src/provider.ts` پیاده می‌کند، به‌علاوهٔ یک خط در `WIRES` در `src/cli.ts`. retry، timeout و SSE مشترک‌اند.
 - هر متن قابل‌دیدن برای کاربر، انگلیسی و در `src/text.ts` است. رابط خط فرمان فارسی ندارد: ترمینال‌های Windows متن راست‌به‌چپ را برعکس یا با جعبهٔ خالی نشان می‌دهند (`spikes/001-tui-bidi/README.md`). دادهٔ فارسی (ورودی کاربر، پاسخ مدل، نام فایل) بدون تغییر ذخیره و عبور داده می‌شود.
 - تاریخ: ذخیره ISO-8601 UTC؛ نمایش `YYYY-MM-DD HH:MM:SSZ`.

@@ -124,10 +124,9 @@ test('cli: bad input fails with exit code 1 and a message on stderr', () => {
   const w = workspace([]);
   for (const [args, pattern] of [
     [['run', 'x'], /set base_url and model in yash\.config\.json next to the harness/],
-    [['frobnicate'], /usage: yash/],
     [['run'], /usage: yash/], // checked before the provider, so no config is needed to see it
     [['sessions', '--frobnicate'], /usage: yash/],
-    [[], /usage: yash/],
+    [['log'], /no sessions in this workspace yet/],
     [['log', 's-missing'], /session "s-missing" not found/],
     [['run', 'x', '--script', w.script, '--session', 's-missing'], /not found/],
   ] as const) {
@@ -154,4 +153,20 @@ test('cli: a session cannot be resumed from another workspace (its stored path i
     '--db', join(w.cwd, '.yash', 'yash.db'), '--cwd', elsewhere], { encoding: 'utf8', env: { ...process.env, NODE_NO_WARNINGS: '1' } });
   assert.deepEqual([r.status, r.stdout], [1, '']);
   assert.match(r.stderr, /belongs to the workspace/);
+});
+
+test('cli: short forms: text is a task, no command is chat, log and metrics default to the last session', () => {
+  const w = workspace([{ content: 'یک.\nSTATUS: DONE' }]);
+  const first = w.yash('یک فایل بساز', '--script', w.script, '--json'); // same as: run "یک فایل بساز"
+  assert.equal(first.code, 0, first.err);
+  const id = JSON.parse(first.out).session_id;
+  assert.equal(JSON.parse(w.yash('log', '--json').out)[0].session_id, id);
+  assert.equal(JSON.parse(w.yash('metrics', '--json').out).session_id, id);
+  assert.match(w.yash('--help').out, /usage: yash/);
+  assert.equal(w.yash('--help').code, 0);
+  // no command and no terminal: the line-mode chat reads tasks from stdin until EOF
+  const cwdArgs = ['--config', w.config, '--script', w.script, '--cwd', w.cwd, '--json'];
+  const chat = spawnSync(process.execPath, [CLI, ...cwdArgs], { input: 'سلام\n', encoding: 'utf8', env: { ...process.env, NODE_NO_WARNINGS: '1' } });
+  assert.equal(chat.status, 0, chat.stderr);
+  assert.equal(JSON.parse(chat.stdout.trim()).text, 'یک.\nSTATUS: DONE'); // every process starts the script from its first step
 });

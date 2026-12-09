@@ -31,7 +31,12 @@ export const METRIC_LABELS: Record<string, string> = {
 };
 
 export const T = {
-  usage: 'usage: yash <run "text" | chat | sessions | log <session> | metrics <session> | config> [--session id] [--json] [--yes] [--script file] [--config file] [--db path] [--cwd dir] [--max-steps n]',
+  usage: `usage: yash                        full-screen chat in the current folder
+       yash "task"                 run one task, then exit
+       yash sessions | log [session] | metrics [session] | config
+       yash run "task" | chat      the long forms
+options: --yes  --json  --session id  --cwd dir  --config file  --db path  --script file  --max-steps n  --help`,
+  noSessions: 'error: no sessions in this workspace yet.',
   noConfig: 'error: set base_url and model in yash.config.json next to the harness (or a --config file), or use --script.',
   noKey: 'error: environment variable YASH_API_KEY is not set.',
   configUnreadable: (path: string, why: string) => `error: cannot read config file "${path}": ${why}`,
