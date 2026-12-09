@@ -12,6 +12,7 @@ import { sessionMetrics } from './metrics.ts';
 import { openai } from './openai.ts';
 import { HttpProvider, ScriptedProvider, type Wire } from './provider.ts';
 import type { Approval } from './tools.ts';
+import { runTui } from './tui.ts';
 import type { Provider } from './types.ts';
 
 const WIRES: Record<string, Wire> = { openai, anthropic };
@@ -154,6 +155,9 @@ if (!store) {
     const result = await turn(argument);
     rl?.close();
     process.exitCode = result.reason === 'done' ? 0 : 2;
+  } else if (process.stdin.isTTY && process.stdout.isTTY && !flag.json) {
+    process.off('SIGINT', interrupt); // raw mode delivers Ctrl+C as a key; the full-screen chat handles it
+    await runTui(process.stdin, process.stdout, { store, provider, sessionId: sessionId!, cwd: sessionCwd, config });
   } else {
     process.stderr.write(banner);
     rl = createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
