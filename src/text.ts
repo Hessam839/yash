@@ -59,5 +59,6 @@ options: --yes  --json  --session id  --cwd dir  --config file  --db path  --scr
   tuiBusy: 'working... ',
   tuiApprove: '[y/N] ',
   tuiAsk: (tool: string) => `? allow ${tool} with this input?`,
-  tuiHint: 'Enter send | Ctrl+C cancel turn, or quit when idle | Ctrl+D or /exit quit',
+  tuiHint: 'Enter send | PgUp/PgDn, arrows or wheel scroll | Ctrl+C cancel turn, or quit when idle | Ctrl+D or /exit quit',
+  tuiScrolled: (below: number) => `${below} lines below | PgDn or End: back to the latest | Ctrl+C cancel turn, or quit when idle`,
 };

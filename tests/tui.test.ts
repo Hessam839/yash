@@ -8,7 +8,7 @@ import { DEFAULTS } from '../src/config.ts';
 import { Store } from '../src/db.ts';
 import { startSession } from '../src/loop.ts';
 import { ScriptedProvider, type ScriptStep } from '../src/provider.ts';
-import { MIN_COLS, MIN_ROWS, SIDE_WIDTH, fit, frame, width, wrap, type View } from '../src/screen.ts';
+import { MIN_COLS, MIN_ROWS, SIDE_WIDTH, bodyRows, chatRows, fit, frame, width, wrap, type View } from '../src/screen.ts';
 import { runTui } from '../src/tui.ts';
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
@@ -41,6 +41,17 @@ test('screen: newest chat lines stay at the bottom; text is wrapped, cut and mad
   assert.equal(fit('abcdef', 4), 'abc…');
   assert.equal(fit('ab', 4), 'ab  ');
   assert.equal(width('می\u200cشود'), 5); // five letters; ZWNJ takes no cell
+});
+
+test('screen: a fixed top row shows older chat lines; it is clamped to the chat', () => {
+  const v = { ...VIEW, chat: Array.from({ length: 50 }, (_, i) => ({ text: `line ${i}`, tone: 'plain' as const })) };
+  assert.equal(bodyRows(80, 24), 20);
+  assert.equal(chatRows(v.chat, 80), 50);
+  const mid = frame({ ...v, top: 20 }, 80, 24).map(plain);
+  assert.match(mid[1], /│line 20 /);
+  assert.match(mid.at(-4)!, /│line 39 /);
+  assert.match(frame({ ...v, top: -5 }, 80, 24).map(plain)[1], /│line 0 /);
+  assert.match(frame({ ...v, top: 999 }, 80, 24).map(plain).at(-4)!, /│line 49 /);
 });
 
 function terminal(cols = 100, rows = 30) {
@@ -113,6 +124,58 @@ test('tui: Ctrl+C cancels a waiting turn and refuses its tool; Ctrl+C when idle 
   assert.equal(events.findLast((e) => e.type === 'turn/end')!.payload.reason, 'cancelled');
   assert.equal(events.find((e) => e.type === 'tool/result')!.payload.meta.approval, 'rejected');
   t.keys('\x03');
+  await done;
+});
+
+test('tui: a long reply can be scrolled with PgUp/PgDn, arrows (= mouse wheel) and Home/End', async () => {
+  const long = Array.from({ length: 80 }, (_, i) => `row ${i}`).join('\n');
+  const s = session([{ content: long + '\nSTATUS: DONE' }]);
+  const t = terminal(100, 30); // 26 chat rows; the chat is 84 rows: prompt, 80 rows, STATUS, turn end, blank
+  const done = runTui(t.input, t.output, s.opts);
+  assert.match(t.output.data, /\x1b\[\?1007h/); // alternate scroll: the terminal sends the wheel as arrow keys, text selection keeps working
+  t.keys('long\r');
+  await until(() => plain(t.output.data).includes('[done | 1 steps]'), 'turn end');
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const step = async (keys: string, what: string, top: RegExp, bottom: RegExp) => {
+    t.keys(keys);
+    await until(() => top.test(last()) && bottom.test(last()), what);
+  };
+  await step('\x1b[5~', 'page up (25 rows)', /│row 32 /, /│row 57 /);
+  assert.match(last(), /25 lines below/);
+  await step('\x1b[A\x1b[A', 'two arrows in one chunk (3 rows each, one wheel notch)', /│row 26 /, /│row 51 /);
+  await step('\x1b[H', 'Home', /│you> long /, /│row 24 /);
+  await step('\x1b[B\x1b[B\x1b[B', 'three arrows down', /│row 8 /, /│row 33 /);
+  await step('\x1b[6~', 'page down', /│row 33 /, /│row 58 /);
+  await step('\x1b[F', 'End', /│row 57 /, /│\[done \| 1 steps\]/);
+  assert.doesNotMatch(last(), /lines below/);
+  t.keys('/exit\r');
+  await done;
+  assert.ok(t.output.data.endsWith('\x1b[?1007l\x1b[?25h\x1b[?1049l'), 'scroll mode switched off on exit');
+});
+
+test('tui: while scrolled up, new output does not move the view, and scroll keys never answer an approval', async () => {
+  const s = session([{ content: Array.from({ length: 60 }, (_, i) => `a${i}`).join('\n') + '\nSTATUS: DONE' },
+    { tool_calls: [{ name: 'write_file', arguments: { path: 'x.txt', content: 'x' } }] }, { content: 'second\nSTATUS: DONE' }]);
+  const t = terminal(100, 30);
+  const done = runTui(t.input, t.output, s.opts);
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  t.keys('one\r');
+  await until(() => plain(t.output.data).includes('[done | 1 steps]'), 'first turn');
+  t.keys('go\r');
+  await until(() => last().includes('[y/N] '), 'approval waits');
+  t.keys('\x1b[5~');
+  await until(() => /│a19 /.test(last()) && /│a44 /.test(last()), 'scrolled into the first reply');
+  assert.equal(existsSync(join(s.cwd, 'x.txt')), false);
+  assert.match(last(), /\[y\/N\] /); // PgUp was a scroll, not a "no"
+  t.keys('y');
+  await until(() => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/end').length === 2, 'second turn');
+  await until(() => !last().includes('[y/N] '), 'repaint after the turn');
+  assert.match(last(), /│a19 /);
+  assert.match(last(), /│a44 /);
+  assert.doesNotMatch(last(), /│second /);
+  t.keys('\x1b[F');
+  await until(() => /│second /.test(last()), 'End shows the new reply');
+  t.keys('/exit\r');
   await done;
 });
 

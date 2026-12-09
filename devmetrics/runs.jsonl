@@ -9,3 +9,5 @@
 {"ts":"2026-12-09T03:00:57.563Z","label":"P1","command":"node --test","exit_code":0,"duration_ms":56007,"tests":42,"pass":42,"fail":0,"error":null}
 {"ts":"2026-12-09T03:01:55.042Z","label":"P1-typecheck","command":"node node_modules/typescript/bin/tsc --noEmit","exit_code":0,"duration_ms":2837,"tests":null,"pass":null,"fail":null,"error":null}
 {"ts":"2026-12-09T14:55:39.735Z","label":"yash-bin","command":"node --test","exit_code":0,"duration_ms":68383,"tests":43,"pass":43,"fail":0,"error":null}
+{"ts":"2026-12-09T15:14:51.114Z","label":"tui-scroll","command":"node --test","exit_code":0,"duration_ms":69381,"tests":46,"pass":46,"fail":0,"error":null}
+{"ts":"2026-12-09T15:24:30.659Z","label":"tui-scroll","command":"node --test","exit_code":0,"duration_ms":70037,"tests":46,"pass":46,"fail":0,"error":null}

@@ -3,7 +3,8 @@ import { visible } from './text.ts';
 
 export type Tone = 'plain' | 'dim' | 'tool' | 'ok' | 'error' | 'ask';
 export type Line = { text: string; tone: Tone };
-export type View = { head: string; side: Line[]; chat: Line[]; input: string; hint: string };
+// top: index of the first wrapped chat row shown; undefined follows the newest output.
+export type View = { head: string; side: Line[]; chat: Line[]; input: string; hint: string; top?: number };
 
 const SGR: Record<Tone, string> = { plain: '0', dim: '90', tool: '36', ok: '32', error: '31', ask: '33' };
 export const SIDE_WIDTH = 30;
@@ -44,6 +45,13 @@ export function wrap(text: string, w: number): string[] {
 }
 
 const paint = (tone: Tone, s: string) => `\x1b[${SGR[tone]}m${s}\x1b[0m`;
+const mainWidth = (cols: number) => (cols >= WIDE_COLS ? cols - SIDE_WIDTH - 1 : cols);
+const rowsOf = (chat: Line[], cols: number) => chat.flatMap((l) => wrap(l.text, mainWidth(cols)).map((text) => ({ text, tone: l.tone })));
+
+/** Chat rows visible at this terminal size: everything but the header (and the collapsed side row), divider, input and hint. */
+export const bodyRows = (cols: number, rows: number) => rows - (cols >= WIDE_COLS ? 1 : 2) - 3;
+/** Number of wrapped chat rows, for scrolling. */
+export const chatRows = (chat: Line[], cols: number) => rowsOf(chat, cols).length;
 
 /** One string per terminal row, each exactly `cols` cells wide once SGR codes are removed. */
 export function frame(v: View, cols: number, rows: number): string[] {
@@ -51,12 +59,15 @@ export function frame(v: View, cols: number, rows: number): string[] {
     return Array.from({ length: rows }, (_, i) => fit(i ? '' : `terminal too small (need ${MIN_COLS}x${MIN_ROWS})`, cols));
 
   const wide = cols >= WIDE_COLS;
-  const mainW = wide ? cols - SIDE_WIDTH - 1 : cols;
+  const mainW = mainWidth(cols);
   const out = [`\x1b[7m${fit(visible(v.head), cols)}\x1b[0m`];
   if (!wide) out.push(paint('dim', fit(v.side.map((l) => l.text).filter(Boolean).join(' | '), cols)));
 
-  const body = rows - out.length - 3;
-  const chat = v.chat.flatMap((l) => wrap(l.text, mainW).map((text) => ({ text, tone: l.tone }))).slice(-body); // newest at the bottom
+  const body = bodyRows(cols, rows);
+  const all = rowsOf(v.chat, cols);
+  const last = Math.max(0, all.length - body);
+  const start = v.top === undefined ? last : Math.min(last, Math.max(0, v.top)); // following: newest at the bottom
+  const chat = all.slice(start, start + body);
   for (let i = 0; i < body; i++) {
     const main = chat[i] ? paint(chat[i].tone, fit(chat[i].text, mainW)) : ' '.repeat(mainW);
     if (!wide) { out.push(main); continue; }

@@ -2,7 +2,7 @@
 // pipes and --json keep the line mode in src/cli.ts, so agents and scripts never see escape codes.
 import { runTurn, type RunOpts } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
-import { frame, width, type Line, type View } from './screen.ts';
+import { bodyRows, chatRows, frame, width, type Line, type View } from './screen.ts';
 import { METRIC_LABELS, T, visible } from './text.ts';
 import type { Approval } from './tools.ts';
 
@@ -19,6 +19,17 @@ export type TuiOpts = Omit<RunOpts, 'approve' | 'signal' | 'onDelta' | 'onEvent'
 const SIDE_KEYS = ['turns', 'steps', 'tool_calls', 'tool_errors', 'approvals_denied', 'prompt_tokens', 'completion_tokens', 'usage_missing'];
 const FRAME_MS = 16; // at most ~60 redraws a second while a reply streams (Part79)
 const short = (s: string) => { const v = s.replace(/\s+/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
+// Scroll keys, in rows (page = one screen of chat). The mouse wheel arrives as arrow keys: alternate scroll mode
+// (DECSET 1007) makes the terminal translate it on the alternate screen, so text selection keeps working.
+// Windows Terminal sends one arrow per wheel event (measured), so an arrow moves the usual 3 lines of one wheel notch.
+// ponytail: keyboard arrows move 3 lines too, since the two cannot be told apart. Upgrade: SGR mouse (1000/1006), which costs native selection.
+const LINE = 3;
+const SCROLL: Record<string, (page: number) => number> = {
+  '\x1b[A': () => -LINE, '\x1bOA': () => -LINE, '\x1b[B': () => LINE, '\x1bOB': () => LINE, '\x1b[5~': (p) => -p, '\x1b[6~': (p) => p,
+  '\x1b[H': () => -Infinity, '\x1b[1~': () => -Infinity, '\x1bOH': () => -Infinity,
+  '\x1b[F': () => Infinity, '\x1b[4~': () => Infinity, '\x1bOF': () => Infinity,
+};
+const ESCAPE = /^\x1b(?:\[[0-?]*[ -/]*[@-~]|O.)?/; // one CSI or SS3 sequence, or a lone ESC
 
 export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void> {
   const chat: Line[] = [];
@@ -28,6 +39,13 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   let busy = false;
   let controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let top: number | undefined; // first chat row shown while scrolled up; undefined follows the newest output
+
+  const lastTop = () => Math.max(0, chatRows(chat, output.columns) - bodyRows(output.columns, output.rows));
+  const scroll = (rows: number) => {
+    const next = Math.min(lastTop(), Math.max(0, (top ?? lastTop()) + rows));
+    top = next >= lastTop() ? undefined : next; // back at the bottom: follow new output again
+  };
 
   const side = (): Line[] => {
     const m = sessionMetrics(o.store, o.sessionId) as unknown as Record<string, number | null>;
@@ -36,9 +54,11 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   };
   const paint = () => {
     timer = undefined;
-    const view: View = { head: ` YASH | ${o.sessionId} | ${o.provider.model} | ${o.cwd}`, side: side(), chat, hint: T.tuiHint,
-      input: (pending ? T.tuiApprove : busy ? T.tuiBusy : T.tuiPrompt) + text };
     const { columns: cols, rows } = output;
+    if (top !== undefined && top >= lastTop()) top = undefined; // a resize can make the whole chat fit
+    const below = top === undefined ? 0 : chatRows(chat, cols) - top - bodyRows(cols, rows);
+    const view: View = { head: ` YASH | ${o.sessionId} | ${o.provider.model} | ${o.cwd}`, side: side(), chat, top,
+      hint: below > 0 ? T.tuiScrolled(below) : T.tuiHint, input: (pending ? T.tuiApprove : busy ? T.tuiBusy : T.tuiPrompt) + text };
     const lines = frame(view, cols, rows);
     // Synchronized output (DEC 2026): terminals that know it show the frame at once; the rest ignore the mode.
     output.write('\x1b[?2026h' + lines.map((l, i) => `\x1b[${i + 1};1H${l}`).join('') +
@@ -83,14 +103,22 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       input.off('data', onKey);
       output.off('resize', draw);
       process.off('exit', restore);
-      output.write('\x1b[?25h\x1b[?1049l');
+      output.write('\x1b[?1007l\x1b[?25h\x1b[?1049l');
       input.setRawMode(false);
       input.pause();
       resolve();
     };
     const onKey = (chunk: string) => {
-      if (chunk.startsWith('\x1b')) return; // arrows, function keys: not used
-      for (const c of chunk) {
+      for (let i = 0; i < chunk.length;) {
+        if (chunk[i] === '\x1b') { // scroll keys; any other sequence (function keys) is skipped whole, never typed
+          const seq = ESCAPE.exec(chunk.slice(i))![0];
+          i += seq.length;
+          const rows = SCROLL[seq];
+          if (rows) scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
+          continue;
+        }
+        const c = String.fromCodePoint(chunk.codePointAt(i)!);
+        i += c.length;
         if (c === '\x03') { // Ctrl+C: cancel the running turn; quit when idle
           if (!busy) return restore();
           pending?.('rejected');
@@ -109,7 +137,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       draw();
     };
     process.once('exit', restore); // a crash still gives the user their terminal back
-    output.write('\x1b[?1049h\x1b[2J');
+    output.write('\x1b[?1049h\x1b[?1007h\x1b[2J');
     input.setRawMode(true);
     input.setEncoding('utf8');
     input.on('data', onKey);
