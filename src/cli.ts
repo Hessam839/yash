@@ -16,23 +16,27 @@ import type { Provider } from './types.ts';
 
 const WIRES: Record<string, Wire> = { openai, anthropic };
 
-const { values: flag, positionals } = parseArgs({
-  allowPositionals: true,
-  options: {
-    session: { type: 'string' }, db: { type: 'string' }, cwd: { type: 'string' }, script: { type: 'string' }, config: { type: 'string' },
-    'max-steps': { type: 'string' }, json: { type: 'boolean', default: false }, yes: { type: 'boolean', default: false },
-  },
-});
-const [command, argument] = positionals;
-
 function fail(message: string): never {
   process.stderr.write(message + '\n');
   process.exit(1);
 }
+
+const OPTIONS = {
+  session: { type: 'string' }, db: { type: 'string' }, cwd: { type: 'string' }, script: { type: 'string' }, config: { type: 'string' },
+  'max-steps': { type: 'string' }, json: { type: 'boolean', default: false }, yes: { type: 'boolean', default: false },
+} as const;
+let args;
+try {
+  args = parseArgs({ allowPositionals: true, options: OPTIONS });
+} catch {
+  fail(T.usage); // an unknown flag is a usage error, not a stack trace
+}
+const { values: flag, positionals } = args;
+const [command, argument] = positionals;
 const print = (s: string) => process.stdout.write(s + '\n');
 const short = (s: string) => { const v = visible(s).replace(/\n/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
 
-if (!['run', 'chat', 'sessions', 'log', 'metrics', 'config'].includes(command ?? '')) fail(T.usage);
+if (!['run', 'chat', 'sessions', 'log', 'metrics', 'config'].includes(command ?? '') || (command === 'run' && !argument)) fail(T.usage);
 
 const cwd = resolve(flag.cwd ?? process.cwd());
 
@@ -64,9 +68,9 @@ function makeProvider(): Provider {
 }
 
 function summary(type: string, p: any): string {
-  if (type === 'tool/call') return `${p.name} ${short(p.arguments)}`;
-  if (type === 'tool/result') return `${p.name} ${p.is_error ? 'error' : 'ok'}: ${short(p.content)}`;
-  if (type === 'turn/end') return `${REASONS[p.reason] ?? p.reason}${p.detail ? ': ' + p.detail : ''}`;
+  if (type === 'tool/call') return `${short(p.name)} ${short(p.arguments)}`;
+  if (type === 'tool/result') return `${short(p.name)} ${p.is_error ? 'error' : 'ok'}: ${short(p.content)}`;
+  if (type === 'turn/end') return `${REASONS[p.reason] ?? short(p.reason)}${p.detail ? ': ' + short(p.detail) : ''}`;
   if (type === 'request/header') return `step ${p.step}, ${p.request_chars} chars`;
   if (type === 'assistant/message' || type === 'assistant/attempt') return short(p.content) + (p.tool_calls.length ? ` [${p.tool_calls.map((c: any) => c.name).join(', ')}]` : '');
   return short(p.content ?? '');
@@ -77,30 +81,33 @@ if (!store) {
 } else if (command === 'sessions') {
   const rows = store.sessions();
   if (flag.json) print(JSON.stringify(rows));
-  else for (const s of rows) print(`${s.id}  ${showDate(s.created_at)}  ${s.model}  ${s.cwd}`);
+  // the database lives in the workspace, so everything read back from it is untrusted text
+  else for (const s of rows) print(visible(`${s.id}  ${showDate(s.created_at)}  ${s.model}  ${s.cwd}`));
 } else if (command === 'log' || command === 'metrics') {
-  if (!argument || !store.session(argument)) fail(T.noSession(argument ?? ''));
+  if (!argument || !store.session(argument)) fail(T.noSession(visible(argument ?? '')));
   if (command === 'log') {
     const events = store.events(argument);
     if (flag.json) print(JSON.stringify(events));
-    else for (const e of events) print(`${e.seq}  ${showDate(e.ts)}  ${e.type}  ${summary(e.type, e.payload)}`);
+    else for (const e of events) print(`${e.seq}  ${showDate(e.ts)}  ${visible(e.type)}  ${summary(e.type, e.payload)}`);
   } else {
     const m = sessionMetrics(store, argument) as Record<string, any>;
     if (flag.json) print(JSON.stringify(m));
     else {
       for (const [key, label] of Object.entries(METRIC_LABELS)) print(`${label}: ${m[key] === null ? '-' : m[key]}`);
-      for (const [reason, n] of Object.entries(m.end_reasons)) print(`ended "${REASONS[reason] ?? reason}": ${n}`);
-      for (const t of m.tools) print(`tool ${t.name}: ${t.calls} calls, ${t.errors} errors, ${t.ms} ms`);
+      for (const [reason, n] of Object.entries(m.end_reasons)) print(`ended "${REASONS[reason] ?? visible(reason)}": ${n}`);
+      for (const t of m.tools) print(`tool ${visible(t.name)}: ${t.calls} calls, ${t.errors} errors, ${t.ms} ms`);
     }
   }
 } else {
   const provider = makeProvider();
   let sessionId = flag.session;
-  let sessionCwd = cwd;
+  const sessionCwd = cwd;
   if (sessionId) {
     const existing = store.session(sessionId);
-    if (!existing) fail(T.noSession(sessionId));
-    sessionCwd = existing.cwd; // a session keeps the workspace it was created with
+    if (!existing) fail(T.noSession(visible(sessionId)));
+    // A session keeps its workspace, but the stored path is data from a file the workspace controls:
+    // resuming elsewhere would let a planted database point the tools at another directory.
+    if (resolve(existing.cwd) !== cwd) fail(T.otherWorkspace(visible(existing.cwd)));
     if (recover(store, sessionId)) process.stderr.write(T.recovered + '\n');
   } else {
     sessionId = startSession(store, provider.model, cwd);
@@ -127,13 +134,13 @@ if (!store) {
     busy = true;
     const result = await runTurn({
       store, provider, sessionId: sessionId!, cwd: sessionCwd, approve, config, signal: controller.signal,
-      onDelta: flag.json ? undefined : (t) => process.stdout.write(t),
+      // ponytail: escaped per piece; an escape split across two pieces still prints as text, never as a control
+      onDelta: flag.json ? undefined : (t) => process.stdout.write(visible(t)),
       onEvent: flag.json ? undefined : (type, p) => {
         if (type === 'tool/call') process.stderr.write(T.toolCall(p.name, short(p.arguments)) + '\n');
         if (type === 'tool/result') process.stderr.write(T.toolResult(!p.is_error, p.content.length) + '\n');
       },
-    }, input);
-    busy = false;
+    }, input).finally(() => { busy = false; });
     if (flag.json) print(JSON.stringify({ session_id: sessionId, ...result }));
     else {
       process.stdout.write('\n');
@@ -143,7 +150,6 @@ if (!store) {
   };
 
   if (command === 'run') {
-    if (!argument) fail(T.usage);
     if (!flag.json) process.stderr.write(banner);
     const result = await turn(argument);
     rl?.close();

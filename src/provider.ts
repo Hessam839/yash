@@ -93,7 +93,10 @@ export class HttpProvider implements Provider {
     } catch (e) {
       throw new ProviderError(0, `network: ${message(e)}`);
     }
-    if (!res.ok || !res.body) throw new ProviderError(res.status, `HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`, res.headers);
+    if (!res.ok || !res.body) {
+      const body = await res.text(); // a proxy may echo the request: the key must not reach the log through an error
+      throw new ProviderError(res.status, `HTTP ${res.status}: ${(this.apiKey ? body.replaceAll(this.apiKey, '[REDACTED]') : body).slice(0, 300)}`, res.headers);
+    }
 
     let ttft: number | null = null;
     const tick = () => { ttft ??= Date.now() - started; };

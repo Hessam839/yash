@@ -35,7 +35,8 @@ export function loadConfig(path?: string, overrides: Record<string, unknown> = {
   for (const [key, value] of Object.entries({ ...file, ...overrides })) {
     if (!Object.hasOwn(DEFAULTS, key)) throw new Error(T.configUnknownKey(key));
     const numeric = typeof config[key] === 'number';
-    const valid = numeric ? Number.isInteger(value) && (value as number) >= 1 : typeof value === 'string';
+    // 2^31-1 is the largest delay a Node timer honours; larger values fire after 1 ms
+    const valid = numeric ? Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 2 ** 31 - 1 : typeof value === 'string';
     if (!valid) throw new Error(T.configBadValue(key, numeric ? T.wantInteger : T.wantString));
     config[key] = value;
   }

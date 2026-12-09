@@ -125,6 +125,8 @@ test('cli: bad input fails with exit code 1 and a message on stderr', () => {
   for (const [args, pattern] of [
     [['run', 'x'], /set base_url and model in yash\.config\.json next to the harness/],
     [['frobnicate'], /usage: yash/],
+    [['run'], /usage: yash/], // checked before the provider, so no config is needed to see it
+    [['sessions', '--frobnicate'], /usage: yash/],
     [[], /usage: yash/],
     [['log', 's-missing'], /session "s-missing" not found/],
     [['run', 'x', '--script', w.script, '--session', 's-missing'], /not found/],
@@ -134,4 +136,22 @@ test('cli: bad input fails with exit code 1 and a message on stderr', () => {
     assert.equal(r.out, '');
     assert.match(r.err, pattern);
   }
+});
+
+test('cli: model text cannot drive the terminal; stored strings are shown escaped', () => {
+  const w = workspace([{ content: 'a\x1b]0;pwned\x07b\u009b2Jc\nSTATUS: DONE' }]);
+  const run = w.yash('run', 'x', '--script', w.script);
+  assert.equal(run.code, 0, run.err);
+  assert.doesNotMatch(run.out, /[\x1b\x07\u009b]/);
+  assert.match(run.out, /a\\u001b\]0;pwned\\u0007b\\u009b2Jc/);
+});
+
+test('cli: a session cannot be resumed from another workspace (its stored path is untrusted data)', () => {
+  const w = workspace([{ content: 'STATUS: DONE' }, { content: 'STATUS: DONE' }]);
+  const id = JSON.parse(w.yash('run', 'x', '--script', w.script, '--json').out).session_id;
+  const elsewhere = mkdtempSync(join(tmpdir(), 'yash-other-'));
+  const r = spawnSync(process.execPath, [CLI, '--config', w.config, 'run', 'y', '--script', w.script, '--session', id,
+    '--db', join(w.cwd, '.yash', 'yash.db'), '--cwd', elsewhere], { encoding: 'utf8', env: { ...process.env, NODE_NO_WARNINGS: '1' } });
+  assert.deepEqual([r.status, r.stdout], [1, '']);
+  assert.match(r.stderr, /belongs to the workspace/);
 });

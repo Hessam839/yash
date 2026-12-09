@@ -1,9 +1,9 @@
 // All user-facing text lives here. English only: terminals on Windows do not render Persian correctly (spikes/001-tui-bidi).
 
 // Control and bidi-override characters become visible \uXXXX so approval text cannot be disguised.
-// Tab, newline and ZWNJ (U+200C) are kept.
+// Tab, newline and ZWNJ (U+200C) are kept. C1 controls (U+0080-U+009F) include the 8-bit CSI and OSC.
 export const visible = (s: string) =>
-  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+  s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 
 // Storage is ISO-8601 UTC; display drops the milliseconds and keeps UTC so logs from different machines line up.
 export const showDate = (iso: string) => iso.slice(0, 19).replace('T', ' ') + 'Z';
@@ -38,10 +38,11 @@ export const T = {
   configNotObject: 'error: the config must be a JSON object.',
   configUnknownKey: (key: string) => `error: unknown config key "${visible(key)}".`,
   configBadValue: (key: string, want: string) => `error: invalid value for "${key}" in config; expected ${want}.`,
-  wantInteger: 'a positive integer',
+  wantInteger: 'an integer from 1 to 2147483647',
   wantString: 'a string',
   configFrom: (path: string) => `config: ${path}`,
   noSession: (id: string) => `error: session "${id}" not found.`,
+  otherWorkspace: (dir: string) => `error: this session belongs to the workspace "${dir}"; resume it with --cwd set to that directory.`,
   recovered: 'warning: the previous turn was unfinished; tools without a result were recorded as "unknown" and nothing was run again.',
   approve: (tool: string, args: string) => `\nAllow ${tool} with this input?\n${args}\n[y/N] `,
   toolCall: (name: string, args: string) => `\n> tool ${name} ${args}`,

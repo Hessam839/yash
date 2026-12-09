@@ -29,9 +29,10 @@ test('config: fail-closed on unknown keys, wrong types and unreadable files', ()
   bad('{"max_stepz": 5}', /unknown config key "max_stepz"/);
   bad('{"api_key": "sk-secret"}', /unknown config key "api_key"/); // the key cannot live in the file
   bad('{"__proto__": {"max_steps": 1}}', /unknown config key "__proto__"/);
-  bad('{"max_steps": "25"}', /invalid value for "max_steps" in config; expected a positive integer/);
+  bad('{"max_steps": "25"}', /invalid value for "max_steps" in config; expected an integer from 1 to 2147483647/);
   bad('{"max_steps": 0}', /"max_steps"/);
   bad('{"max_steps": 2.5}', /"max_steps"/);
+  bad('{"shell_timeout_ms": 2147483648}', /"shell_timeout_ms"/); // above 2^31-1 Node fires a timer after 1 ms
   bad('{"shell_timeout_ms": null}', /"shell_timeout_ms"/);
   bad('{"model": 5}', /invalid value for "model" in config; expected a string/);
   bad('[]', /the config must be a JSON object/);

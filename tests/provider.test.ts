@@ -80,6 +80,10 @@ test('provider: retries 500, never retries 401, and a cut stream is "incomplete"
     await assert.rejects(p.complete([], [], () => {}), (e: unknown) => e instanceof ProviderError && e.status === 401);
     assert.equal(bodies.length, 1);
   });
+  await withServer((res) => void res.writeHead(403).end('bad key sk-secret-123 sent'), async (baseUrl) => {
+    const p = new HttpProvider(openai, { ...DEFAULTS, base_url: baseUrl, model: 'm' }, 'sk-secret-123', 1);
+    await assert.rejects(p.complete([], [], () => {}), (e: unknown) => e instanceof ProviderError && !e.message.includes('sk-secret-123') && e.message.includes('[REDACTED]'));
+  });
   await withServer((res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(delta({ content: 'نیمه' }));

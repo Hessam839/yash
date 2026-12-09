@@ -37,6 +37,7 @@ test('db: unknown event type is rejected and secrets are redacted before storage
 test('text: UTC date display, visible bidi controls, ZWNJ kept', () => {
   assert.equal(showDate('2026-12-08T10:00:00.123Z'), '2026-12-08 10:00:00Z');
   assert.equal(visible('a\u202eb\u0007'), 'a\\u202eb\\u0007');
+  assert.equal(visible('\u009b\u2028\u061c'), '\\u009b\\u2028\\u061c'); // 8-bit CSI, line separator, Arabic letter mark
   assert.equal(visible('می\u200cشود\n'), 'می\u200cشود\n');
 });
 
