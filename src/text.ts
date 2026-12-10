@@ -72,6 +72,8 @@ options: --yes  --json  --session id  --cwd dir  --config file  --db path  --scr
   modelChanged: (model: string) => `Active model: ${model}`,
   commandTitle: 'Commands | ↑/↓ | Enter | Esc',
   commandLabels: { '/model': 'Choose model', '/exit': 'Quit chat', '/approve': 'Show approval options' },
+  contextNoEstimate: 'Context: no estimate',
+  contextGauge: (bar: string, percent: string) => `Context [${bar}] ${percent}`,
   tuiHint: 'Enter send | /commands | PgUp/PgDn, arrows or wheel scroll | Ctrl+C cancel turn, or quit when idle | Ctrl+D or /exit quit',
   tuiScrolled: (below: number) => `${below} lines below | PgDn or End: back to the latest | Ctrl+C cancel turn, or quit when idle`,
 };

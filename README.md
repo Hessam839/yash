@@ -73,6 +73,10 @@ Some providers list model IDs without context limits. For those models, add
 `"model_context_windows": { "model-id": 8192 }` to your config using the actual
 context window in tokens. Models with unknown limits cannot be selected.
 Sizing uses a conservative byte estimate, not a model-specific tokenizer.
+The TUI Context gauge shows the latest request's estimated share of the input
+budget after reserving output space and trimming old turns. It shows `>100%`
+if the current turn cannot fit, and no estimate before the first request,
+after switching models, or when the budget is unknown.
 
 بعد در هر پوشه‌ای:
 

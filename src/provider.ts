@@ -1,5 +1,5 @@
 import type { Config } from './config.ts';
-import type { Completion, Message, ModelInfo, Provider, ToolSchema, Usage } from './types.ts';
+import type { Completion, ContextUsage, Message, ModelInfo, Provider, ToolSchema, Usage } from './types.ts';
 
 export class ProviderError extends Error {
   status: number; // 0 = network failure or timeout
@@ -113,25 +113,37 @@ export class HttpProvider implements Provider {
       ? { ...(body as object), max_completion_tokens: this.config.max_tokens } : body;
   }
 
-  fitContext(messages: Message[], tools: ToolSchema[], currentTurnStart: number): Message[] {
+  fitContext(messages: Message[], tools: ToolSchema[], currentTurnStart: number, onUsage?: (usage: ContextUsage) => void): Message[] {
     const budget = this.inputBudget;
     // ponytail: budget by wire UTF-8 bytes plus framing allowance; conservative estimate, not a tokenizer.
     // Upgrade to provider token counting when available for the selected model.
     if (budget === undefined) return messages;
-    const fits = (candidate: Message[]) => Buffer.byteLength(JSON.stringify(this.body(candidate, tools))) + 16 * (candidate.length + tools.length + 1) <= budget;
-    if (fits(messages)) return messages;
+    const estimate = (candidate: Message[]) => Buffer.byteLength(JSON.stringify(this.body(candidate, tools))) + 16 * (candidate.length + tools.length + 1);
+    const full = estimate(messages);
+    if (full <= budget) {
+      onUsage?.({ estimated: full, budget });
+      return messages;
+    }
     const system = messages.filter((m) => m.role === 'system');
     const starts = messages.flatMap((m, i) => m.role === 'user' && i <= currentTurnStart ? [i] : []);
     const suffix = (i: number) => [...system, ...messages.slice(starts[i])];
     let lo = 0, hi = starts.length - 1;
-    if (!fits(suffix(hi))) throw new Error('Current turn and tool schemas exceed model context budget');
+    let fitted = suffix(hi);
+    let size = estimate(fitted);
+    if (size > budget) {
+      onUsage?.({ estimated: size, budget });
+      throw new Error('Current turn and tool schemas exceed model context budget');
+    }
     // Keep the largest recent suffix that fits. Starting at a user message keeps tool calls with their results.
     while (lo < hi) {
       const mid = Math.floor((lo + hi) / 2);
-      if (fits(suffix(mid))) hi = mid;
+      const candidate = suffix(mid);
+      const estimated = estimate(candidate);
+      if (estimated <= budget) { hi = mid; fitted = candidate; size = estimated; }
       else lo = mid + 1;
     }
-    return suffix(lo);
+    onUsage?.({ estimated: size, budget });
+    return fitted;
   }
 
   async complete(messages: Message[], tools: ToolSchema[], onDelta: (t: string) => void, signal?: AbortSignal): Promise<Completion> {

@@ -81,6 +81,7 @@ test('tui: a turn streams into the chat, the side panel counts it, and the termi
   t.keys('list files\r');
   await until(() => plain(t.output.data).includes('[done | 2 steps]'), 'turn end');
   await until(() => plain(t.output.data).includes('input tokens: 50'), 'side panel update');
+  assert.match(plain(t.output.data), /Context: no estimate/);
   const screen = plain(t.output.data);
   for (const part of ['| Example Gateway | scripted |', 'you> list files', '> tool list_dir', 'ok (', 'Two files.', 'STATUS: DONE', 'tool calls: 1', '\x1b[?2026h'].map(plain))
     assert.ok(screen.includes(part) || t.output.data.includes(part), part);
@@ -221,7 +222,7 @@ test('tui: a resize redraws at the new size and a too-small terminal gets a mess
 
 test('tui: /model discovers models and switches request budgets without deleting history', async () => {
   const s = session([]);
-  const requests: { model: string; max_completion_tokens: number; messages: { content: string }[] }[] = [];
+  const requests: { model: string; max_completion_tokens: number; messages: { content: string }[]; tools: unknown[] }[] = [];
   const catalog: string[] = [];
   const server = createServer(async (req, res) => {
     if (req.method === 'GET') {
@@ -243,9 +244,18 @@ test('tui: /model discovers models and switches request budgets without deleting
   const t = terminal();
   const done = runTui(t.input, t.output, { ...s.opts, config, provider });
   const endCount = () => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/end').length;
+  const usage = (i: number, budget: number) => {
+    const request = requests[i];
+    const bytes = Buffer.byteLength(JSON.stringify(request));
+    const overhead = 16 * (request.messages.length + request.tools.length + 1);
+    const ratio = (bytes + overhead) / budget;
+    const filled = Math.floor(ratio * 10);
+    return 'Context [' + '#'.repeat(filled) + '-'.repeat(10 - filled) + '] ~' + Math.round(ratio * 100) + '%';
+  };
   const old = 'old '.repeat(2000).trim();
   try {
     const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+    await until(() => last().includes('Context: no estimate'), 'no request yet');
     t.keys('/');
     await until(() => last().includes('Commands |'), 'slash opens commands');
     assert.match(last(), /> \/model  Choose model/);
@@ -256,6 +266,7 @@ test('tui: /model discovers models and switches request budgets without deleting
     await until(() => !last().includes('Commands |'), 'Esc closes commands');
     t.keys(old + '\r');
     await until(() => endCount() === 1, 'initial turn');
+    await until(() => last().includes(usage(0, 64_000 - DEFAULTS.max_tokens)), 'first request gauge');
     t.keys('/commands\r');
     await until(() => last().includes('Commands |'), 'explicit commands menu');
     t.keys('\x1b[B');
@@ -266,17 +277,25 @@ test('tui: /model discovers models and switches request budgets without deleting
     t.keys('\x1b[F\r');
     await until(() => plain(t.output.data).includes('Set model_context_windows in config.'), 'unknown limit warning');
     assert.equal(provider.model, 'big');
-    t.keys('\x1b[A\rshort\r');
+    t.keys('\x1b[A\r');
+    await until(() => last().includes('Context: no estimate'), 'model switch clears gauge');
+    t.output.columns = MIN_COLS;
+    t.output.emit('resize');
+    t.keys('short\r');
     await until(() => endCount() === 2, 'small model turn');
     assert.equal(requests[1].model, 'small');
     assert.equal(s.store.events(s.opts.sessionId).findLast((e) => e.type === 'turn/start')!.payload.config.model, 'small');
     assert.equal(requests[1].max_completion_tokens, 256);
     assert.deepEqual(requests[1].messages.slice(1).map((m) => m.content), ['short']);
+    await until(() => last().includes(usage(1, 4096 - 256)), 'fitted request gauge in narrow layout');
+    t.keys('x'.repeat(4096) + '\r');
+    await until(() => last().includes('Context [##########] >100%'), 'oversized current turn gauge');
+    assert.equal(requests.length, 2);
     t.keys('/model\r');
     await until(() => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'))).includes('Model 2 of 3'), 'picker reopened');
     assert.deepEqual(catalog, ['/v1/models', '/v1/models?after=big']);
     t.keys('\x1b[A\rmore\r');
-    await until(() => endCount() === 3, 'big model turn');
+    await until(() => endCount() === 4, 'big model turn');
     assert.equal(requests[2].model, 'big');
     assert.equal(requests[2].max_completion_tokens, DEFAULTS.max_tokens);
     assert.equal(requests[2].messages[1].content, old);

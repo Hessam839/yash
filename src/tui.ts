@@ -6,7 +6,7 @@ import { sessionMetrics } from './metrics.ts';
 import { bodyRows, chatRows, floatingBox, frame, MIN_COLS, MIN_ROWS, width, type Line, type View } from './screen.ts';
 import { METRIC_LABELS, T, visible } from './text.ts';
 import type { Approval } from './tools.ts';
-import type { ModelInfo } from './types.ts';
+import type { ContextUsage, ModelInfo } from './types.ts';
 
 export type TermIn = {
   setRawMode(raw: boolean): unknown; setEncoding(enc: 'utf8'): unknown; resume(): unknown; pause(): unknown;
@@ -16,7 +16,7 @@ export type TermOut = {
   columns: number; rows: number; write(s: string): unknown;
   on(event: 'resize', f: () => void): unknown; off(event: 'resize', f: () => void): unknown;
 };
-export type TuiOpts = Omit<RunOpts, 'approve' | 'signal' | 'onDelta' | 'onEvent'>;
+export type TuiOpts = Omit<RunOpts, 'approve' | 'signal' | 'onDelta' | 'onEvent' | 'onContextUsage'>;
 
 const SIDE_KEYS = ['turns', 'steps', 'tool_calls', 'tool_errors', 'approvals_denied', 'prompt_tokens', 'completion_tokens', 'usage_missing'];
 const COMMANDS = Object.keys(T.commandLabels) as (keyof typeof T.commandLabels)[];
@@ -43,6 +43,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   let commandIndex = 0;
   const commandsOpen = () => !busy && text === '/';
   let config = o.config;
+  let contextUsage: ContextUsage | undefined;
   // ponytail: cache for this TUI run; add explicit refresh if live catalog changes matter.
   let modelCatalog: ModelInfo[] | undefined;
   let picker: { abort: AbortController; index: number; models?: ModelInfo[]; error?: string } | undefined;
@@ -56,9 +57,16 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     top = next >= lastTop() ? undefined : next; // back at the bottom: follow new output again
   };
 
+  const contextLine = (): Line => {
+    if (!contextUsage) return { text: T.contextNoEstimate, tone: 'dim' };
+    const ratio = contextUsage.estimated / contextUsage.budget;
+    const filled = Math.floor(Math.min(1, ratio) * 10);
+    const percent = ratio > 1 ? '>100%' : `~${Math.round(ratio * 100)}%`;
+    return { text: T.contextGauge('#'.repeat(filled) + '-'.repeat(10 - filled), percent), tone: ratio > 1 ? 'error' : 'plain' };
+  };
   const side = (): Line[] => {
     const m = sessionMetrics(o.store, o.sessionId) as unknown as Record<string, number | null>;
-    return [{ text: 'session', tone: 'dim' }, { text: o.sessionId, tone: 'plain' }, { text: o.provider.model, tone: 'plain' }, { text: '', tone: 'plain' },
+    return [contextLine(), { text: 'session', tone: 'dim' }, { text: o.sessionId, tone: 'plain' }, { text: o.provider.model, tone: 'plain' }, { text: '', tone: 'plain' },
       ...SIDE_KEYS.map((k): Line => ({ text: `${METRIC_LABELS[k]}: ${m[k] ?? '-'}`, tone: k === 'tool_errors' && m[k] ? 'error' : 'plain' }))];
   };
   const pickerRows = (rows: number): string[] => {
@@ -138,6 +146,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       }
       picker = undefined;
       config = { ...config, model: model.id };
+      contextUsage = undefined;
       modelNotice(T.modelChanged(model.id), 'ok');
     }
   };
@@ -149,6 +158,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     try {
       const r = await runTurn({
         ...o, config, approve, signal: controller.signal,
+        onContextUsage: (usage) => { contextUsage = usage; draw(); },
         onDelta: (t) => { if (!current) chat.push((current = { text: '', tone: 'plain' })); current.text += t; draw(); },
         onEvent: (type, p) => {
           if (type === 'tool/call') say({ text: `> tool ${p.name} ${short(p.arguments)}`, tone: 'tool' });
