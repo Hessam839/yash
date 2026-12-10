@@ -1,0 +1,151 @@
+{
+  "loopback": {
+    "source": "loopback-http",
+    "generated_at": "2026-12-10T14:12:05.003Z",
+    "node": "v26.7.0",
+    "platform": "win32",
+    "results": [
+      {
+        "api": "openai",
+        "injected_status": 429,
+        "retry_hint": null,
+        "attempts": 2,
+        "backoff_ms": 3026
+      },
+      {
+        "api": "openai",
+        "injected_status": 503,
+        "retry_hint": null,
+        "attempts": 2,
+        "backoff_ms": 2974
+      },
+      {
+        "api": "openai",
+        "injected_status": 429,
+        "retry_hint": "false",
+        "attempts": 1,
+        "backoff_ms": null
+      },
+      {
+        "api": "openai",
+        "injected_status": 400,
+        "retry_hint": "true",
+        "attempts": 2,
+        "backoff_ms": 3004
+      },
+      {
+        "api": "anthropic",
+        "injected_status": 429,
+        "retry_hint": null,
+        "attempts": 2,
+        "backoff_ms": 3004
+      },
+      {
+        "api": "anthropic",
+        "injected_status": 503,
+        "retry_hint": null,
+        "attempts": 2,
+        "backoff_ms": 618
+      },
+      {
+        "api": "anthropic",
+        "injected_status": 429,
+        "retry_hint": "false",
+        "attempts": 1,
+        "backoff_ms": null
+      },
+      {
+        "api": "anthropic",
+        "injected_status": 400,
+        "retry_hint": "true",
+        "attempts": 2,
+        "backoff_ms": 989
+      }
+    ]
+  },
+  "gateway": {
+    "source": "fault-injection-proxy-with-live-gateway",
+    "generated_at": "2026-12-10T14:23:37.763Z",
+    "node": "v26.7.0",
+    "platform": "win32",
+    "model": "cx/gpt-6.2-sol",
+    "results": [
+      {
+        "api": "openai",
+        "injected_status": 429,
+        "retry_hint": null,
+        "attempts": 2,
+        "backoff_ms": 3022,
+        "upstream_statuses": [
+          200
+        ]
+      },
+      {
+        "api": "openai",
+        "injected_status": 503,
+        "retry_hint": null,
+        "attempts": 2,
+        "backoff_ms": 867,
+        "upstream_statuses": [
+          200
+        ]
+      },
+      {
+        "api": "openai",
+        "injected_status": 429,
+        "retry_hint": "false",
+        "attempts": 1,
+        "backoff_ms": null,
+        "upstream_statuses": []
+      },
+      {
+        "api": "openai",
+        "injected_status": 400,
+        "retry_hint": "true",
+        "attempts": 2,
+        "backoff_ms": 1063,
+        "upstream_statuses": [
+          200
+        ]
+      },
+      {
+        "api": "anthropic",
+        "injected_status": 429,
+        "retry_hint": null,
+        "attempts": 2,
+        "backoff_ms": 1578,
+        "upstream_statuses": [
+          200
+        ]
+      },
+      {
+        "api": "anthropic",
+        "injected_status": 503,
+        "retry_hint": null,
+        "attempts": 2,
+        "backoff_ms": 833,
+        "upstream_statuses": [
+          200
+        ]
+      },
+      {
+        "api": "anthropic",
+        "injected_status": 429,
+        "retry_hint": "false",
+        "attempts": 1,
+        "backoff_ms": null,
+        "upstream_statuses": []
+      },
+      {
+        "api": "anthropic",
+        "injected_status": 400,
+        "retry_hint": "true",
+        "attempts": 2,
+        "backoff_ms": 699,
+        "upstream_statuses": [
+          200
+        ]
+      }
+    ]
+  }
+}
