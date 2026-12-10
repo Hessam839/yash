@@ -91,19 +91,20 @@ export async function runTurn(o: RunOpts, input: string): Promise<TurnResult> {
   emit('turn/start', { config: o.config }); // every turn records the settings it ran with
   emit('user/message', { content: input });
   const messages = history(store.events(sid));
+  const currentTurnStart = messages.length - 1;
   let lastSignature = '';
   let repeats = 0;
 
   while (steps < maxSteps) {
     if (o.signal?.aborted) return end('cancelled');
     steps++;
-    emit('request/header', { step: steps, model: provider.model, api: provider.api, tools: TOOL_SCHEMAS.map((t) => t.name),
-      message_count: messages.length, request_chars: JSON.stringify(messages).length + TOOL_SCHEMA_CHARS });
-
     const started = Date.now();
     let c: Completion;
     try {
-      c = await provider.complete(messages, TOOL_SCHEMAS, o.onDelta ?? (() => {}), o.signal);
+      const request = provider.fitContext?.(messages, TOOL_SCHEMAS, currentTurnStart) ?? messages;
+      emit('request/header', { step: steps, model: provider.model, api: provider.api, tools: TOOL_SCHEMAS.map((t) => t.name),
+        message_count: request.length, request_chars: JSON.stringify(request).length + TOOL_SCHEMA_CHARS });
+      c = await provider.complete(request, TOOL_SCHEMAS, o.onDelta ?? (() => {}), o.signal);
     } catch (e) {
       return end(o.signal?.aborted ? 'cancelled' : 'provider_error', visible(e instanceof Error ? e.message : String(e)).slice(0, 500));
     }

@@ -1,5 +1,5 @@
 import type { Config } from './config.ts';
-import type { Completion, Message, Provider, ToolSchema, Usage } from './types.ts';
+import type { Completion, Message, ModelInfo, Provider, ToolSchema, Usage } from './types.ts';
 
 export class ProviderError extends Error {
   status: number; // 0 = network failure or timeout
@@ -48,8 +48,10 @@ async function* sse(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
 
 // Streaming HTTP provider. Retry, timeout and SSE framing are shared; the wire decides the protocol.
 export class HttpProvider implements Provider {
-  model: string;
+  get model() { return this.config.model; }
   api: string;
+  private inputBudget: number | undefined;
+  private readonly outputCap: number;
   private wire: Wire;
   private config: Config;
   private apiKey: string;
@@ -58,10 +60,78 @@ export class HttpProvider implements Provider {
   constructor(wire: Wire, config: Config, apiKey: string, retryBaseMs = 1000) {
     this.wire = wire;
     this.config = config;
+    this.outputCap = config.max_tokens;
     this.apiKey = apiKey;
     this.retryBaseMs = retryBaseMs;
-    this.model = config.model;
     this.api = wire.api;
+    const context = this.configuredContext(config.model);
+    if (context) this.selectModel({ id: config.model, context });
+  }
+
+  private configuredContext(id: string): number | undefined {
+    const windows = this.config.model_context_windows;
+    return Object.hasOwn(windows, id) ? windows[id] : undefined;
+  }
+
+  async listModels(signal: AbortSignal): Promise<ModelInfo[]> {
+    const url = new URL(this.config.base_url.replace(/\/+$/, '') + '/models');
+    const models = new Map<string, ModelInfo>();
+    const cursors = new Set<string>();
+    const limit = (n: unknown): number | undefined => typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : undefined;
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.config.request_timeout_ms)]);
+    for (;;) {
+      const res = await fetch(url, { headers: this.wire.headers(this.apiKey), signal: deadline, redirect: 'error' });
+      if (!res.ok) throw new ProviderError(res.status, `Model list: HTTP ${res.status}`);
+      const page = await res.json() as { data?: unknown; has_more?: unknown; last_id?: unknown } | null;
+      if (!Array.isArray(page?.data)) throw new Error('Invalid model list');
+      for (const m of page.data) {
+        if (typeof m?.id !== 'string' || !m.id.trim() || /[\s\p{Cc}]/u.test(m.id)) continue;
+        const input = limit(m.max_input_tokens);
+        const context = this.configuredContext(m.id) ?? limit(m.context_window) ?? limit(m.context_length) ?? limit(m.max_model_len);
+        const output = limit(m.max_output_tokens) ?? limit(m.max_completion_tokens) ?? limit(m.top_provider?.max_completion_tokens);
+        models.set(m.id, { id: m.id, context, input, output });
+      }
+      if (page.has_more !== true) break;
+      const cursor = page.last_id ?? page.data.at(-1)?.id;
+      if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) throw new Error('Invalid model list pagination');
+      cursors.add(cursor);
+      url.searchParams.set(this.api === 'anthropic' ? 'after_id' : 'after', cursor);
+    }
+    return [...models.values()].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  selectModel({ id, context, input, output }: ModelInfo): void {
+    if ((!context && !input) || context === 1) throw new Error('Context limit unavailable for this model');
+    const max_tokens = Math.min(this.outputCap, output ?? Infinity, context ? Math.floor(context / 2) : Infinity);
+    this.inputBudget = Math.min(input ?? Infinity, context ? context - max_tokens : Infinity);
+    this.config = { ...this.config, model: id, max_tokens };
+  }
+
+  private body(messages: Message[], tools: ToolSchema[]): unknown {
+    const body = this.wire.body(this.config, messages, tools);
+    return this.inputBudget !== undefined && this.api === 'openai'
+      ? { ...(body as object), max_completion_tokens: this.config.max_tokens } : body;
+  }
+
+  fitContext(messages: Message[], tools: ToolSchema[], currentTurnStart: number): Message[] {
+    const budget = this.inputBudget;
+    // ponytail: budget by wire UTF-8 bytes plus framing allowance; conservative estimate, not a tokenizer.
+    // Upgrade to provider token counting when available for the selected model.
+    if (budget === undefined) return messages;
+    const fits = (candidate: Message[]) => Buffer.byteLength(JSON.stringify(this.body(candidate, tools))) + 16 * (candidate.length + tools.length + 1) <= budget;
+    if (fits(messages)) return messages;
+    const system = messages.filter((m) => m.role === 'system');
+    const starts = messages.flatMap((m, i) => m.role === 'user' && i <= currentTurnStart ? [i] : []);
+    const suffix = (i: number) => [...system, ...messages.slice(starts[i])];
+    let lo = 0, hi = starts.length - 1;
+    if (!fits(suffix(hi))) throw new Error('Current turn and tool schemas exceed model context budget');
+    // Keep the largest recent suffix that fits. Starting at a user message keeps tool calls with their results.
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (fits(suffix(mid))) hi = mid;
+      else lo = mid + 1;
+    }
+    return suffix(lo);
   }
 
   async complete(messages: Message[], tools: ToolSchema[], onDelta: (t: string) => void, signal?: AbortSignal): Promise<Completion> {
@@ -88,7 +158,7 @@ export class HttpProvider implements Provider {
         method: 'POST',
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         headers: { 'content-type': 'application/json', ...this.wire.headers(this.apiKey) },
-        body: JSON.stringify(this.wire.body(this.config, messages, tools)),
+        body: JSON.stringify(this.body(messages, tools)),
       });
     } catch (e) {
       throw new ProviderError(0, `network: ${message(e)}`);

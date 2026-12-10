@@ -4,6 +4,7 @@ import { T } from './text.ts';
 // Every tunable of the harness, with its default. UNMEASURED = a guess until phase 2 measures it.
 // The API key is deliberately absent: it lives only in the YASH_API_KEY environment variable.
 export const DEFAULTS = {
+  provider_name: '', // display label; empty uses the API protocol name
   api: 'openai', // wire protocol: 'openai' | 'anthropic'
   base_url: '', // API root including /v1
   model: '',
@@ -13,9 +14,10 @@ export const DEFAULTS = {
   max_output_chars: 20_000, // UNMEASURED; tool output shown to the model
   max_file_bytes: 1_000_000, // read_file refuses larger files
   max_command_chars: 2_000, // longer shell commands are denied, never truncated for display
-  shell_timeout_ms: 60_000, // UNMEASURED
+  shell_timeout_ms: 300_000, // UNMEASURED
   max_attempts: 3, // UNMEASURED; provider attempts per request
   request_timeout_ms: 300_000, // UNMEASURED
+  model_context_windows: {} as Record<string, number>, // total tokens by model ID, when the API omits limits
 };
 export type Config = typeof DEFAULTS;
 
@@ -34,6 +36,14 @@ export function loadConfig(path?: string, overrides: Record<string, unknown> = {
   const config: Record<string, unknown> = { ...DEFAULTS };
   for (const [key, value] of Object.entries({ ...file, ...overrides })) {
     if (!Object.hasOwn(DEFAULTS, key)) throw new Error(T.configUnknownKey(key));
+    if (key === 'model_context_windows') {
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          Object.entries(value).some(([id, n]) => !id.trim() || !Number.isSafeInteger(n) || n < 2)) {
+        throw new Error(T.configBadValue(key, 'an object mapping model IDs to integer context windows of at least 2 tokens'));
+      }
+      config[key] = value;
+      continue;
+    }
     const numeric = typeof config[key] === 'number';
     // 2^31-1 is the largest delay a Node timer honours; larger values fire after 1 ms
     const valid = numeric ? Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 2 ** 31 - 1 : typeof value === 'string';

@@ -2,4 +2,5 @@ node_modules/
 .yash/
 # the harness config names the provider endpoint; it stays local
 /yash.config.json
+/yash.config.json.back
 .env

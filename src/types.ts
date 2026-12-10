@@ -20,8 +20,12 @@ export type ToolSchema = {
   description: string;
   parameters: { type: 'object'; properties: Record<string, { type: string; description: string }>; required: string[] };
 };
+export type ModelInfo = { id: string; context?: number; input?: number; output?: number };
 export interface Provider {
   model: string;
   api: string; // 'openai' | 'anthropic' | 'scripted'; logged with every request
+  listModels?(signal: AbortSignal): Promise<ModelInfo[]>;
+  selectModel?(model: ModelInfo): void;
+  fitContext?(messages: Message[], tools: ToolSchema[], currentTurnStart: number): Message[];
   complete(messages: Message[], tools: ToolSchema[], onDelta: (text: string) => void, signal?: AbortSignal): Promise<Completion>;
 }

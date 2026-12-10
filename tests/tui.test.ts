@@ -1,13 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULTS } from '../src/config.ts';
 import { Store } from '../src/db.ts';
 import { startSession } from '../src/loop.ts';
-import { ScriptedProvider, type ScriptStep } from '../src/provider.ts';
+import { HttpProvider, ScriptedProvider, type ScriptStep } from '../src/provider.ts';
+import { openai } from '../src/openai.ts';
 import { MIN_COLS, MIN_ROWS, SIDE_WIDTH, bodyRows, chatRows, fit, frame, width, wrap, type View } from '../src/screen.ts';
 import { runTui } from '../src/tui.ts';
 
@@ -73,13 +76,13 @@ async function until(check: () => boolean, what: string) {
 test('tui: a turn streams into the chat, the side panel counts it, and the terminal is restored on /exit', async () => {
   const s = session([{ tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] }, { content: 'Two files.\nSTATUS: DONE', usage: { prompt_tokens: 50, completion_tokens: 7 } }]);
   const t = terminal();
-  const done = runTui(t.input, t.output, s.opts);
+  const done = runTui(t.input, t.output, { ...s.opts, config: { ...s.opts.config, provider_name: 'Example Gateway' } });
   assert.match(t.output.data, /\x1b\[\?1049h/); // alternate screen
   t.keys('list files\r');
   await until(() => plain(t.output.data).includes('[done | 2 steps]'), 'turn end');
   await until(() => plain(t.output.data).includes('input tokens: 50'), 'side panel update');
   const screen = plain(t.output.data);
-  for (const part of ['you> list files', '> tool list_dir', 'ok (', 'Two files.', 'STATUS: DONE', 'tool calls: 1', '\x1b[?2026h'].map(plain))
+  for (const part of ['| Example Gateway | scripted |', 'you> list files', '> tool list_dir', 'ok (', 'Two files.', 'STATUS: DONE', 'tool calls: 1', '\x1b[?2026h'].map(plain))
     assert.ok(screen.includes(part) || t.output.data.includes(part), part);
   t.keys('/exit\r');
   await done;
@@ -189,4 +192,79 @@ test('tui: a resize redraws at the new size and a too-small terminal gets a mess
   await until(() => plain(t.output.data).includes('terminal too small'), 'small-terminal message');
   t.keys('/exit\r');
   await done;
+});
+
+
+test('tui: /model discovers models and switches request budgets without deleting history', async () => {
+  const s = session([]);
+  const requests: { model: string; max_completion_tokens: number; messages: { content: string }[] }[] = [];
+  const catalog: string[] = [];
+  const server = createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      catalog.push(req.url!);
+      res.end(JSON.stringify(req.url!.includes('after=')
+        ? { data: [{ id: 'small', context_window: 4096, max_output_tokens: 256 }, { id: 'unknown' }] }
+        : { data: [{ id: 'big' }], has_more: true, last_id: 'big' }));
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString()));
+    res.end('data: {"choices":[{"delta":{"content":"STATUS: DONE"},"finish_reason":"stop"}]}\n\n');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const config = { ...DEFAULTS, model: 'big', model_context_windows: { big: 64_000 },
+    base_url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` };
+  const provider = new HttpProvider(openai, config, 'test-key');
+  const t = terminal();
+  const done = runTui(t.input, t.output, { ...s.opts, config, provider });
+  const endCount = () => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/end').length;
+  const old = 'old '.repeat(2000).trim();
+  try {
+    const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+    t.keys('/');
+    await until(() => last().includes('Commands |'), 'slash opens commands');
+    assert.match(last(), /> \/model  Choose model/);
+    assert.match(last(), /\/exit  Quit chat/);
+    assert.match(last(), /Enter send \| \/commands/);
+    assert.deepEqual(catalog, []);
+    t.keys('\x1b');
+    await until(() => !last().includes('Commands |'), 'Esc closes commands');
+    t.keys(old + '\r');
+    await until(() => endCount() === 1, 'initial turn');
+    t.keys('/commands\r');
+    await until(() => last().includes('Commands |'), 'explicit commands menu');
+    t.keys('\x1b[B');
+    await until(() => /> \/exit/.test(last()), 'down selects exit');
+    t.keys('\x1b[A\r');
+    await until(() => plain(t.output.data).includes('Model 1 of 3'), 'model picker');
+    assert.deepEqual(catalog, ['/v1/models', '/v1/models?after=big']);
+    t.keys('\x1b[F\r');
+    await until(() => plain(t.output.data).includes('Set model_context_windows in config.'), 'unknown limit warning');
+    assert.equal(provider.model, 'big');
+    t.keys('\x1b[A\rshort\r');
+    await until(() => endCount() === 2, 'small model turn');
+    assert.equal(requests[1].model, 'small');
+    assert.equal(s.store.events(s.opts.sessionId).findLast((e) => e.type === 'turn/start')!.payload.config.model, 'small');
+    assert.equal(requests[1].max_completion_tokens, 256);
+    assert.deepEqual(requests[1].messages.slice(1).map((m) => m.content), ['short']);
+    t.keys('/model\r');
+    await until(() => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'))).includes('Model 2 of 3'), 'picker reopened');
+    assert.deepEqual(catalog, ['/v1/models', '/v1/models?after=big']);
+    t.keys('\x1b[A\rmore\r');
+    await until(() => endCount() === 3, 'big model turn');
+    assert.equal(requests[2].model, 'big');
+    assert.equal(requests[2].max_completion_tokens, DEFAULTS.max_tokens);
+    assert.equal(requests[2].messages[1].content, old);
+  } finally {
+    t.keys('\x1b\x03');
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await until(() => {
+      t.keys('/exit\r');
+      return t.input.listenerCount('data') === 0;
+    }, 'terminal closed');
+    await done;
+    s.store.close();
+  }
 });

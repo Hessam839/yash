@@ -15,10 +15,10 @@ const file = (content: string) => {
 
 test('config: defaults, then the file, then flags; a BOM is tolerated', () => {
   assert.deepEqual(loadConfig(), DEFAULTS);
-  assert.deepEqual(Object.keys(DEFAULTS), ['api', 'base_url', 'model', 'max_tokens', 'max_steps', 'repeat_limit', 'max_output_chars',
-    'max_file_bytes', 'max_command_chars', 'shell_timeout_ms', 'max_attempts', 'request_timeout_ms']);
-  const path = file('\uFEFF' + JSON.stringify({ api: 'anthropic', model: 'مدل', max_steps: 7 }));
-  assert.deepEqual(loadConfig(path), { ...DEFAULTS, api: 'anthropic', model: 'مدل', max_steps: 7 });
+  assert.deepEqual(Object.keys(DEFAULTS), ['provider_name', 'api', 'base_url', 'model', 'max_tokens', 'max_steps', 'repeat_limit', 'max_output_chars',
+    'max_file_bytes', 'max_command_chars', 'shell_timeout_ms', 'max_attempts', 'request_timeout_ms', 'model_context_windows']);
+  const path = file('\uFEFF' + JSON.stringify({ provider_name: 'Example Gateway', api: 'anthropic', model: 'مدل', max_steps: 7 }));
+  assert.deepEqual(loadConfig(path), { ...DEFAULTS, provider_name: 'Example Gateway', api: 'anthropic', model: 'مدل', max_steps: 7 });
   assert.equal(loadConfig(path, { max_steps: 2 }).max_steps, 2);
   assert.equal(loadConfig(undefined, { repeat_limit: 5 }).repeat_limit, 5);
   assert.equal(DEFAULTS.max_steps, 25); // loading never mutates the defaults
@@ -34,6 +34,8 @@ test('config: fail-closed on unknown keys, wrong types and unreadable files', ()
   bad('{"max_steps": 2.5}', /"max_steps"/);
   bad('{"shell_timeout_ms": 2147483648}', /"shell_timeout_ms"/); // above 2^31-1 Node fires a timer after 1 ms
   bad('{"shell_timeout_ms": null}', /"shell_timeout_ms"/);
+  bad('{"model_context_windows":{"m":"8192"}}', /"model_context_windows"/);
+  assert.deepEqual(loadConfig(file('{"model_context_windows":{"m":8192}}')).model_context_windows, { m: 8192 });
   bad('{"model": 5}', /invalid value for "model" in config; expected a string/);
   bad('[]', /the config must be a JSON object/);
   bad('"x"', /the config must be a JSON object/);

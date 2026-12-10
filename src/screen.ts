@@ -44,6 +44,16 @@ export function wrap(text: string, w: number): string[] {
   return out;
 }
 
+// Overlay rows are painted after the frame. Cursor moves avoid slicing ANSI or wide text underneath.
+export function floatingBox(lines: string[], cols: number, rows: number): string {
+  if (cols < MIN_COLS || rows < MIN_ROWS) return '';
+  const w = Math.min(cols - 4, 68);
+  const x = Math.floor((cols - w) / 2) + 1;
+  const box = [`┌${'─'.repeat(w - 2)}┐`, ...lines.map((s) => `│ ${fit(visible(s), w - 4)} │`), `└${'─'.repeat(w - 2)}┘`];
+  const y = Math.floor((rows - box.length) / 2) + 1;
+  return box.map((s, i) => `\x1b[${y + i};${x}H\x1b[0;37;44m${s}\x1b[0m`).join('');
+}
+
 const paint = (tone: Tone, s: string) => `\x1b[${SGR[tone]}m${s}\x1b[0m`;
 const mainWidth = (cols: number) => (cols >= WIDE_COLS ? cols - SIDE_WIDTH - 1 : cols);
 const rowsOf = (chat: Line[], cols: number) => chat.flatMap((l) => wrap(l.text, mainWidth(cols)).map((text) => ({ text, tone: l.tone })));

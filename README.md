@@ -57,8 +57,22 @@ npm link         # فرمان yash
 یک فایل `yash.config.json` کنار هارنس (همین پوشه) بسازید و کلید را در متغیر محیطی `YASH_API_KEY` بگذارید:
 
 ```json
-{ "api": "openai", "base_url": "https://host/v1", "model": "..." }
+{ "provider_name": "Example Gateway", "api": "openai", "base_url": "https://host/v1", "model": "..." }
 ```
+
+`provider_name` is an optional TUI label. When blank or omitted, the header shows the API protocol name.
+
+In full-screen chat, enter `/model` to open the model picker. The first
+non-empty `/models` result is cached until exit. Use
+↑/↓ and Enter to switch models, or Esc to cancel. Selection lasts until exit.
+Requests reserve output space and drop old conversation from the request when
+needed. Saved history stays intact. If the current turn alone exceeds the
+estimated budget, start a shorter turn or select a larger model.
+
+Some providers list model IDs without context limits. For those models, add
+`"model_context_windows": { "model-id": 8192 }` to your config using the actual
+context window in tokens. Models with unknown limits cannot be selected.
+Sizing uses a conservative byte estimate, not a model-specific tokenizer.
 
 بعد در هر پوشه‌ای:
 

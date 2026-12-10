@@ -2,9 +2,10 @@
 // pipes and --json keep the line mode in src/cli.ts, so agents and scripts never see escape codes.
 import { runTurn, type RunOpts } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
-import { bodyRows, chatRows, frame, width, type Line, type View } from './screen.ts';
+import { bodyRows, chatRows, floatingBox, frame, MIN_COLS, MIN_ROWS, width, type Line, type View } from './screen.ts';
 import { METRIC_LABELS, T, visible } from './text.ts';
 import type { Approval } from './tools.ts';
+import type { ModelInfo } from './types.ts';
 
 export type TermIn = {
   setRawMode(raw: boolean): unknown; setEncoding(enc: 'utf8'): unknown; resume(): unknown; pause(): unknown;
@@ -17,6 +18,7 @@ export type TermOut = {
 export type TuiOpts = Omit<RunOpts, 'approve' | 'signal' | 'onDelta' | 'onEvent'>;
 
 const SIDE_KEYS = ['turns', 'steps', 'tool_calls', 'tool_errors', 'approvals_denied', 'prompt_tokens', 'completion_tokens', 'usage_missing'];
+const COMMANDS = Object.keys(T.commandLabels) as (keyof typeof T.commandLabels)[];
 const FRAME_MS = 16; // at most ~60 redraws a second while a reply streams (Part79)
 const short = (s: string) => { const v = s.replace(/\s+/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
 // Scroll keys, in rows (page = one screen of chat). The mouse wheel arrives as arrow keys: alternate scroll mode
@@ -37,6 +39,12 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   let current: Line | null = null; // the assistant line that is streaming
   let pending: ((a: Approval) => void) | null = null;
   let busy = false;
+  let commandIndex = 0;
+  const commandsOpen = () => !busy && text === '/';
+  let config = o.config;
+  // ponytail: cache for this TUI run; add explicit refresh if live catalog changes matter.
+  let modelCatalog: ModelInfo[] | undefined;
+  let picker: { abort: AbortController; index: number; models?: ModelInfo[]; error?: string } | undefined;
   let controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let top: number | undefined; // first chat row shown while scrolled up; undefined follows the newest output
@@ -52,17 +60,29 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     return [{ text: 'session', tone: 'dim' }, { text: o.sessionId, tone: 'plain' }, { text: o.provider.model, tone: 'plain' }, { text: '', tone: 'plain' },
       ...SIDE_KEYS.map((k): Line => ({ text: `${METRIC_LABELS[k]}: ${m[k] ?? '-'}`, tone: k === 'tool_errors' && m[k] ? 'error' : 'plain' }))];
   };
+  const pickerRows = (rows: number): string[] => {
+    if (!picker) return [];
+    const { index, models } = picker;
+    if (!models) return [T.modelLoading, 'Esc cancel'];
+    const count = Math.min(7, rows - 6, models.length);
+    const start = Math.max(0, Math.min(index - Math.floor(count / 2), models.length - count));
+    return [T.modelTitle, ...models.slice(start, start + count).map((m, i) =>
+      `${start + i === index ? '>' : ' '} ${m.id === o.provider.model ? '*' : ' '} ${m.context || m.input ? ' ' : '?'} ${m.id}`),
+      picker.error ?? T.modelPosition(index + 1, models.length)];
+  };
   const paint = () => {
     timer = undefined;
     const { columns: cols, rows } = output;
     if (top !== undefined && top >= lastTop()) top = undefined; // a resize can make the whole chat fit
     const below = top === undefined ? 0 : chatRows(chat, cols) - top - bodyRows(cols, rows);
-    const view: View = { head: ` YASH | ${o.sessionId} | ${o.provider.model} | ${o.cwd}`, side: side(), chat, top,
+    const view: View = { head: ` YASH | ${o.sessionId} | ${config.provider_name.trim() || o.provider.api} | ${o.provider.model} | ${o.cwd}`, side: side(), chat, top,
       hint: below > 0 ? T.tuiScrolled(below) : T.tuiHint, input: (pending ? T.tuiApprove : busy ? T.tuiBusy : T.tuiPrompt) + text };
     const lines = frame(view, cols, rows);
+    const box = picker ? pickerRows(rows) : commandsOpen() ? [T.commandTitle,
+      ...COMMANDS.map((cmd, i) => (i === commandIndex ? '> ' : '  ') + cmd + '  ' + T.commandLabels[cmd])] : undefined;
     // Synchronized output (DEC 2026): terminals that know it show the frame at once; the rest ignore the mode.
     output.write('\x1b[?2026h' + lines.map((l, i) => `\x1b[${i + 1};1H${l}`).join('') +
-      `\x1b[${rows - 1};${Math.min(width(visible(view.input)) + 1, cols)}H\x1b[?2026l`);
+      (box ? floatingBox(box, cols, rows) : '') + `\x1b[${rows - 1};${Math.min(width(visible(view.input)) + 1, cols)}H\x1b[?2026l`);
   };
   const draw = () => { timer ??= setTimeout(paint, FRAME_MS); };
   const say = (line: Line) => { current = null; chat.push(line); draw(); };
@@ -73,13 +93,61 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     pending = (a) => { pending = null; say({ text: a === 'allowed' ? 'y' : 'n', tone: 'ask' }); resolve(a); };
   });
 
+  const modelNotice = (text: string, tone: Line['tone']) => { top = undefined; say({ text, tone }); };
+  const openPicker = async () => {
+    const { provider } = o;
+    if (!provider.listModels || !provider.selectModel) return modelNotice(T.modelUnsupported, 'error');
+    const state = picker = { abort: new AbortController(), index: 0 };
+    draw();
+    try {
+      const models = modelCatalog ?? await provider.listModels(state.abort.signal);
+      if (picker !== state) return;
+      if (!models.length) { picker = undefined; return modelNotice(T.modelEmpty, 'error'); }
+      picker.models = modelCatalog = models;
+      picker.index = Math.max(0, models.findIndex((m) => m.id === provider.model));
+      draw();
+    } catch {
+      if (picker !== state) return;
+      picker = undefined;
+      modelNotice(T.modelListFailed, 'error');
+    }
+  };
+  const pickerKey = (key: string) => {
+    if (!picker) return;
+    if (key === '\x1b' || key === '\x03' || key === '\x04') {
+      picker.abort.abort();
+      picker = undefined;
+      return;
+    }
+    const { models, index } = picker;
+    if (!models || output.columns < MIN_COLS || output.rows < MIN_ROWS) return;
+    const delta = SCROLL[key]?.(7);
+    if (delta) {
+      picker.error = undefined;
+      const step = Math.abs(delta) === LINE ? Math.sign(delta) : delta;
+      picker.index = Math.max(0, Math.min(models.length - 1, index + step));
+    }
+    if (key === '\r' || key === '\n') {
+      const model = models[index];
+      try {
+        o.provider.selectModel!(model);
+      } catch {
+        picker.error = T.modelUnknownContext;
+        return;
+      }
+      picker = undefined;
+      config = { ...config, model: model.id };
+      modelNotice(T.modelChanged(model.id), 'ok');
+    }
+  };
+
   const turn = async (prompt: string) => {
     busy = true;
     controller = new AbortController();
     say({ text: T.tuiPrompt + prompt, tone: 'plain' });
     try {
       const r = await runTurn({
-        ...o, approve, signal: controller.signal,
+        ...o, config, approve, signal: controller.signal,
         onDelta: (t) => { if (!current) chat.push((current = { text: '', tone: 'plain' })); current.text += t; draw(); },
         onEvent: (type, p) => {
           if (type === 'tool/call') say({ text: `> tool ${p.name} ${short(p.arguments)}`, tone: 'tool' });
@@ -113,12 +181,17 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
         if (chunk[i] === '\x1b') { // scroll keys; any other sequence (function keys) is skipped whole, never typed
           const seq = ESCAPE.exec(chunk.slice(i))![0];
           i += seq.length;
+          if (picker) { pickerKey(seq); continue; }
           const rows = SCROLL[seq];
-          if (rows) scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
+          if (commandsOpen()) {
+            if (seq === '\x1b') text = '';
+            else if (rows) commandIndex = rows(1) < 0 ? 0 : COMMANDS.length - 1;
+          } else if (rows) scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
           continue;
         }
         const c = String.fromCodePoint(chunk.codePointAt(i)!);
         i += c.length;
+        if (picker) { pickerKey(c); continue; }
         if (c === '\x03') { // Ctrl+C: cancel the running turn; quit when idle
           if (!busy) return restore();
           pending?.('rejected');
@@ -126,13 +199,17 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
         } else if (c === '\x04') { if (!busy) return restore(); }
         else if (pending) pending(c === 'y' || c === 'Y' ? 'allowed' : 'rejected'); // fail-closed: any other key is "no"
         else if (c === '\r' || c === '\n') {
-          const line = text.trim();
+          if (commandsOpen() && (output.columns < MIN_COLS || output.rows < MIN_ROWS)) continue;
+          const line = commandsOpen() ? COMMANDS[commandIndex] : text.trim();
           if (busy || !line) continue;
           text = '';
+          if (line === '/commands') { text = '/'; commandIndex = 0; continue; }
           if (line === '/exit') return restore();
+          if (line === '/model') { void openPicker(); continue; }
           void turn(line);
         } else if (c === '\x7f' || c === '\b') text = [...text].slice(0, -1).join('');
         else if (c >= ' ') text += c;
+        if (commandsOpen()) commandIndex = 0;
       }
       draw();
     };
