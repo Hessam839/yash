@@ -83,6 +83,18 @@ async function until(check: () => boolean, what: string) {
   assert.ok(check(), `timed out waiting for: ${what}`);
 }
 
+async function bounded<T>(promise: Promise<T>, what: string, ms = 2_500): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for: ${what}`)), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
 test('tui: SIGTERM and SIGHUP restore the terminal even if output fails', async (ctx) => {
   const exit = ctx.mock.method(process, 'exit', () => undefined);
   for (const [signal, code] of [['SIGTERM', 143], ['SIGHUP', 129]] as const) {
@@ -286,6 +298,89 @@ test('tui: a resize redraws at the new size and a too-small terminal gets a mess
   await done;
 });
 
+
+test('tui: Tab inserts highlighted commands; Enter runs them and parameter commands leave a draft', async (ctx) => {
+  ctx.mock.method(process, 'exit', () => undefined);
+  const s = session([{ content: 'provider was called\nSTATUS: DONE' }]);
+  const t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const calls = () => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/start').length;
+  try {
+    t.keys('/');
+    await until(() => /> \/model  Choose model/.test(last()), 'model highlighted in slash menu');
+    let before = t.output.data.length;
+    t.keys('\t');
+    await until(() => t.output.data.length > before, 'Tab repaint');
+    assert.match(last(), /you> \/model\s/, 'Tab must insert the highlighted command into the composer');
+    assert.doesNotMatch(last(), /Commands \|/);
+    assert.doesNotMatch(plain(t.output.data), /Model discovery unavailable/);
+    assert.equal(calls(), 0, 'Tab must not dispatch the command');
+    assert.equal(s.store.events(s.opts.sessionId).filter((e) => e.type === 'user/message').length, 0);
+    t.keys(String.fromCharCode(13));
+    await until(() => last().includes('Model discovery unavailable'), 'Enter dispatches inserted model command');
+    assert.equal(calls(), 0, 'local command must not reach provider');
+    t.keys('/commands' + String.fromCharCode(13));
+    await until(() => /> \/model/.test(last()), 'menu reopened');
+    t.keys('\x1b[B\x1b[B');
+    await until(() => /> \/approve/.test(last()), 'parameter command highlighted');
+    before = t.output.data.length;
+    t.keys('	');
+    await until(() => t.output.data.length > before, 'Tab inserts parameter command');
+    assert.match(last(), /you> \/approve /, 'Enter on a parameter command must leave an editable draft');
+    t.keys('disable' + String.fromCharCode(13));
+    await until(() => last().includes('Approval mode: disable'), 'parameter command submitted');
+    assert.equal(calls(), 0);
+  } finally {
+    // Draft contents and terminal size must not determine whether cleanup can quit.
+    process.listeners('SIGTERM').at(-1)!('SIGTERM');
+    await bounded(done, 'Tab fixture terminated');
+    assert.equal(t.input.listenerCount('data'), 0);
+    s.store.close();
+  }
+});
+
+test('tui: Tab is ignored while approval is pending and on a too-small terminal', async (ctx) => {
+  ctx.mock.method(process, 'exit', () => undefined);
+  const s = session([
+    { tool_calls: [{ name: 'write_file', arguments: { path: 'guard.txt', content: 'x' } }] },
+    { content: 'STATUS: BLOCKED refused' },
+  ]);
+  const t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const events = () => s.store.events(s.opts.sessionId);
+  try {
+    t.keys('go' + String.fromCharCode(13));
+    await until(() => last().includes('[y/N] '), 'approval waits');
+    t.keys('\t');
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(last(), /\[y\/N\] /, 'Tab must leave the approval pending');
+    assert.equal(events().filter((e) => e.type === 'tool/result').length, 0, 'Tab must not answer approval');
+    assert.equal(events().filter((e) => e.type === 'user/message').length, 1);
+    t.keys('n');
+    await until(() => last().includes('[blocked: refused | 2 steps]'), 'approval refused');
+    assert.equal(existsSync(join(s.cwd, 'guard.txt')), false);
+    Object.assign(t.output, { columns: 30, rows: 8, data: '' });
+    t.output.emit('resize');
+    await until(() => last().includes('terminal too small'), 'small terminal');
+    t.keys('/' + String.fromCharCode(9));
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(events().filter((e) => e.type === 'user/message').length, 1);
+    Object.assign(t.output, { columns: 100, rows: 30 });
+    t.output.emit('resize');
+    await until(() => last().includes('you> /'), 'restored composer');
+    assert.doesNotMatch(last(), /you> \/model/, 'Tab at a small size must not insert a command');
+  } finally {
+    // Cancel a still-pending turn before closing its store, including on assertion failure.
+    t.keys('\x03');
+    await until(() => events().some((e) => e.type === 'turn/end'), 'approval turn settled');
+    if (t.input.listenerCount('data')) process.listeners('SIGTERM').at(-1)!('SIGTERM');
+    await bounded(done, 'approval fixture terminated');
+    assert.equal(t.input.listenerCount('data'), 0);
+    s.store.close();
+  }
+});
 
 test('tui: discovers startup model budget and switches models without deleting history', async () => {
   const s = session([]);

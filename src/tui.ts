@@ -1,6 +1,7 @@
 // Full-screen chat (sketch C): alternate screen, raw keys, side panel with live metrics. Used only when both ends are a TTY;
 // pipes and --json keep the line mode in src/cli.ts, so agents and scripts never see escape codes.
 import { isApprovalMode } from './config.ts';
+import { CHAT_COMMANDS, handleChatCommand } from './chat-commands.ts';
 import type { EventType } from './db.ts';
 import { runTurn, sessionCommand, type RunOpts } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
@@ -21,7 +22,8 @@ export type TuiOpts = Omit<RunOpts, 'approve' | 'signal' | 'onDelta' | 'onEvent'
 
 const ACTIVITY_KEYS = ['turns', 'steps', 'tool_calls', 'tool_errors', 'approvals_denied'];
 const TOKEN_KEYS = ['prompt_tokens', 'completion_tokens', 'usage_missing'];
-const COMMANDS = Object.keys(T.commandLabels) as (keyof typeof T.commandLabels)[];
+const COMMANDS = ['/model', '/exit', '/approve', ...CHAT_COMMANDS.filter((c) => !['/model', '/exit', '/approve'].includes(c.name)).map((c) => c.name)] as string[];
+const commandLabel = (cmd: string) => cmd === '/model' ? 'Choose model' : CHAT_COMMANDS.find((c) => c.name === cmd)?.summary ?? '';
 const FRAME_MS = 16; // at most ~60 redraws a second while a reply streams (Part79)
 const short = (s: string) => { const v = s.replace(/\s+/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
 // Scroll keys, in rows (page = one screen of chat). The mouse wheel arrives as arrow keys: alternate scroll mode
@@ -62,8 +64,9 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
 
   const lastTop = () => Math.max(0, chatRows(chat, output.columns) - bodyRows(output.columns, output.rows));
   const scroll = (rows: number) => {
-    const next = Math.min(lastTop(), Math.max(0, (top ?? lastTop()) + rows));
-    top = next >= lastTop() ? undefined : next; // back at the bottom: follow new output again
+    const last = lastTop();
+    const next = Math.min(last, Math.max(0, (top ?? last) + rows));
+    top = next >= last ? undefined : next; // back at the bottom: follow new output again
   };
 
   const contextLine = (): Line => {
@@ -91,6 +94,12 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       `${start + i === index ? '>' : ' '} ${m.id === o.provider.model ? '*' : ' '} ${m.context || m.input ? ' ' : '?'} ${m.id}`),
       picker.error ?? T.modelPosition(index + 1, models.length)];
   };
+  const commandRows = (rows: number): string[] => {
+    const count = Math.max(1, Math.min(COMMANDS.length, rows - 6));
+    const start = Math.max(0, Math.min(commandIndex - Math.floor(count / 2), COMMANDS.length - count));
+    return [T.commandTitle, ...COMMANDS.slice(start, start + count).map((cmd, i) =>
+      (start + i === commandIndex ? '> ' : '  ') + cmd + '  ' + commandLabel(cmd))];
+  };
   const paint = () => {
     timer = undefined;
     const { columns: cols, rows } = output;
@@ -102,8 +111,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       hint: pending ? T.tuiApprovalHint : below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint,
       input: pending ? T.tuiApprove : busy ? T.tuiBusy : T.tuiPrompt + text, inputCursor: pending || busy ? undefined : T.tuiPrompt.length + caret, inputTone: pending ? 'ask' : busy ? 'dim' : 'plain' };
     const lines = frame(view, cols, rows);
-    const box = picker ? pickerRows(rows) : commandsOpen() ? [T.commandTitle,
-      ...COMMANDS.map((cmd, i) => (i === commandIndex ? '> ' : '  ') + cmd + '  ' + T.commandLabels[cmd])] : undefined;
+    const box = picker ? pickerRows(rows) : commandsOpen() ? commandRows(rows) : undefined;
     // Synchronized output (DEC 2026): terminals that know it show the frame at once; the rest ignore the mode.
     const cursor = box || cols < MIN_COLS || rows < MIN_ROWS ? '\x1b[?25l' :
       `\x1b[${rows - 1};${composer(view.input, cols, view.inputCursor).column}H\x1b[?25h`;
@@ -265,6 +273,14 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
         const c = String.fromCodePoint(chunk.codePointAt(i)!);
         i += c.length;
         if (picker) { pickerKey(c); continue; }
+        if (c === '\t') {
+          if (!pending && commandsOpen() && output.columns >= MIN_COLS && output.rows >= MIN_ROWS) {
+            const command = COMMANDS[commandIndex];
+            text = command + (CHAT_COMMANDS.find((item) => item.name === command)?.syntax ? ' ' : '');
+            caret = text.length;
+          }
+          continue;
+        }
         if (c === '\x03') { // Ctrl+C: cancel the running turn; quit when idle
           if (!busy) return restore();
           pending?.('rejected');
@@ -275,12 +291,18 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           if (commandsOpen() && (output.columns < MIN_COLS || output.rows < MIN_ROWS)) continue;
           const line = commandsOpen() ? COMMANDS[commandIndex] : text.trim();
           if (busy || !line) continue;
+          const escaped = line.startsWith('//');
           text = '';
           caret = 0;
           if (line === '/commands') { text = '/'; caret = 1; commandIndex = 0; continue; }
           if (line === '/exit') return restore();
           if (line === '/model') { void openPicker(); continue; }
-          if (/^\/approve(?:\s|$)/.test(line)) {
+          if (line.startsWith('/') && !escaped) {
+            const result = handleChatCommand(line, { cwd: o.cwd, configPath: o.runtimePaths?.configPath,
+              dbPath: o.runtimePaths?.dbPath ?? '(unavailable)', config, store: o.store, sessionId });
+            if (result.handled) { top = undefined; say({ text: result.text ?? '', tone: 'accent' }); continue; }
+          }
+          if (line.startsWith('/approve') && (line.length === 8 || /\s/.test(line[8]))) {
             const mode = line.slice('/approve'.length).trim();
             top = undefined;
             if (isApprovalMode(mode)) config = { ...config, approval: mode };
@@ -293,7 +315,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
             if (local.next) { sessionId = local.next; loadChat(); }
             top = undefined;
             say({ text: local.message, tone: 'accent' });
-          } else void turn(line);
+          } else void turn(escaped ? line.slice(1) : line);
         } else if (!busy && (c === '\x7f' || c === '\b')) {
           const start = left();
           text = text.slice(0, start) + text.slice(caret);

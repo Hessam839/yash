@@ -212,3 +212,22 @@ test('cli: short forms: text is a task, no command is chat, log and metrics defa
   assert.equal(chat.status, 0, chat.stderr);
   assert.equal(JSON.parse(chat.stdout.trim()).text, 'یک.\nSTATUS: DONE'); // every process starts the script from its first step
 });
+
+test('cli line chat: local commands stay offline, unknown and escaped slash dispatch correctly', () => {
+  const w = workspace([{ content: 'first scripted answer\nSTATUS: DONE' }, { content: 'second scripted answer\nSTATUS: DONE' }]), db = join(w.cwd, 'custom.sqlite');
+  const chat = spawnSync(process.execPath, [CLI, 'chat', '--config', w.config, '--db', db, '--cwd', w.cwd, '--script', w.script, '--json'],
+    { input: '/help config\n/status\n/model\n/commands\n/model extra\n/commands extra\n//escaped\nordinary\n/exit\n', encoding: 'utf8', env: { ...process.env, NODE_NO_WARNINGS: '1' }, timeout: 60_000 });
+  assert.match(chat.stderr, /Latest turn: not started/);
+  assert.match(chat.stderr, /full-screen chat only\.\r?\n/);
+  assert.match(chat.stderr, /Usage: \/model/);
+  assert.match(chat.stderr, /Usage: \/commands/);
+  assert.equal(chat.status, 0, chat.stderr);
+  const lines = chat.stdout.trim().split('\n');
+  assert.equal(lines.length, 2);
+  assert.deepEqual(lines.map(line => JSON.parse(line).text), ['first scripted answer\nSTATUS: DONE', 'second scripted answer\nSTATUS: DONE']);
+  assert.match(chat.stderr, /config|usage/i); assert.match(chat.stderr, /model/i); assert.match(chat.stderr, /commands/i);
+  assert.equal(existsSync(db), true); assert.equal(existsSync(join(w.cwd, '.yash', 'yash.db')), false);
+  const store = new Store(db);
+  try { const user = store.events(JSON.parse(lines[0]).session_id).filter(e => e.type === 'user/message').map(e => e.payload.content); assert.deepEqual(user, ['/escaped', 'ordinary']); }
+  finally { store.close(); }
+});

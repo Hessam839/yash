@@ -18,6 +18,7 @@ export type RunOpts = {
   cwd: string;
   approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>;
   config: Config;
+  runtimePaths?: { configPath?: string; dbPath: string };
   signal?: AbortSignal;
   onContextUsage?: (usage: ContextUsage) => void;
   onDelta?: (text: string) => void;
@@ -120,6 +121,18 @@ export async function runTurn(o: RunOpts, input: string): Promise<TurnResult> {
   emit('user/message', { content: input });
   const messages = history(store.events(sid));
   const currentTurnStart = messages.length - 1;
+  if (o.runtimePaths) {
+    const runtimeContext = {
+      current_model: provider.model,
+      approval_mode: o.config.approval,
+      capabilities: ['offline help', 'local chat commands', 'tool-assisted workspace tasks'],
+      paths: o.runtimePaths,
+    };
+    const systemMessage = messages.find((message) => message.role === 'system');
+    if (systemMessage) {
+      systemMessage.content += `\n\nRuntime self-help metadata (JSON; paths are effective runtime paths, not secrets):\n${JSON.stringify(runtimeContext)}`;
+    }
+  }
   let lastSignature = '';
   let repeats = 0;
 

@@ -21,6 +21,30 @@ function setup(steps: ScriptStep[], extra: Partial<RunOpts> = {}) {
 const call = (name: string, args: unknown) => ({ name, arguments: args });
 const readA = call('read_file', { path: 'a.txt' });
 
+test('loop: runtime paths and live settings reach the request without exposing config secrets', async () => {
+  const config = { ...DEFAULTS, api: 'openai', base_url: 'https://fake-url-credential@example.invalid/v1?api_key=fake-config-key', model: 'configured-model', approval: 'allow' as const };
+  const s = setup([{ content: 'STATUS: DONE' }], {
+    config,
+    runtimePaths: { configPath: '/effective/config.json', dbPath: '/effective/state.sqlite' },
+  });
+  const persistedSystem = structuredClone(s.store.events(s.sessionId)[0].payload);
+
+  await runTurn(s.opts, 'show runtime');
+
+  const system = s.provider.requests[0].find((message) => message.role === 'system')!;
+  assert.match(system.content, /Runtime self-help metadata/);
+  const metadataText = system.content.slice(system.content.indexOf('Runtime self-help metadata (JSON; paths are effective runtime paths, not secrets):') + 'Runtime self-help metadata (JSON; paths are effective runtime paths, not secrets):'.length).trim();
+  const metadata = JSON.parse(metadataText);
+  assert.deepEqual(metadata, {
+    current_model: s.provider.model,
+    approval_mode: 'allow',
+    capabilities: ['offline help', 'local chat commands', 'tool-assisted workspace tasks'],
+    paths: { configPath: '/effective/config.json', dbPath: '/effective/state.sqlite' },
+  });
+  assert.doesNotMatch(system.content, /fake-url-credential|fake-config-key|example\\.invalid|base_url|\"api\"/);
+  assert.deepEqual(s.store.events(s.sessionId)[0].payload, persistedSystem);
+});
+
 test('loop: the system message names the real shell', () => {
   const s = setup([]);
   const shell = process.platform === 'win32' ? 'cmd.exe (PATH may contain Unix tools such as find; prefer PowerShell or node for scripting)' : '/bin/sh';

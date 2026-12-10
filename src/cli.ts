@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface, type Interface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
@@ -13,12 +13,13 @@ import { openai } from './openai.ts';
 import { HttpProvider, ScriptedProvider, type Wire } from './provider.ts';
 import type { Approval } from './tools.ts';
 import { runTui } from './tui.ts';
+import { handleChatCommand } from './chat-commands.ts';
 import type { Provider } from './types.ts';
 
 const WIRES: Record<string, Wire> = { openai, anthropic };
 
 function fail(message: string): never {
-  process.stderr.write(message + '\n');
+  writeSync(2, message + '\n');
   process.exit(1);
 }
 
@@ -62,19 +63,24 @@ try {
 if (!Object.hasOwn(WIRES, config.api)) fail(T.configBadValue('api', Object.keys(WIRES).join(' | ')));
 if (flag.yes) config = { ...config, approval: 'allow' };
 
+const dbPath = resolve(flag.db ?? join(cwd, '.yash', 'yash.db'));
 function openStore(): Store {
-  const dbPath = resolve(flag.db ?? join(cwd, '.yash', 'yash.db'));
   mkdirSync(dirname(dbPath), { recursive: true });
   return new Store(dbPath);
 }
 const store = command === 'config' ? null : openStore(); // printing the config creates no database
 
-function makeProvider(): Provider {
+function makeProvider(allowUnavailable = false): Provider {
   if (flag.script) return new ScriptedProvider(JSON.parse(readFileSync(flag.script, 'utf8')));
-  if (!config.base_url || !config.model) fail(T.noConfig);
-  const apiKey = process.env.YASH_API_KEY;
-  if (!apiKey) fail(T.noKey);
-  return new HttpProvider(WIRES[config.api], config, apiKey);
+  const unavailable = !config.base_url || !config.model ? T.noConfig : !process.env.YASH_API_KEY ? T.noKey : undefined;
+  if (unavailable) {
+    if (!allowUnavailable) fail(unavailable);
+    return {
+      api: config.api, model: config.model ?? '',
+      async complete() { throw new Error(unavailable); },
+    };
+  }
+  return new HttpProvider(WIRES[config.api], config, process.env.YASH_API_KEY!);
 }
 
 function summary(type: string, p: any): string {
@@ -111,7 +117,8 @@ if (!store) {
     }
   }
 } else {
-  const provider = makeProvider();
+  let provider: Provider | undefined = command === 'run' ? makeProvider() : undefined;
+  const getProvider = () => provider ??= makeProvider();
   let sessionId = flag.session;
   const sessionCwd = cwd;
   if (sessionId) {
@@ -122,7 +129,7 @@ if (!store) {
     if (resolve(existing.cwd) !== cwd) fail(T.otherWorkspace(visible(existing.cwd)));
     if (recover(store, sessionId)) process.stderr.write(T.recovered + '\n');
   } else {
-    sessionId = startSession(store, provider.model, cwd);
+    sessionId = startSession(store, config.model ?? '', cwd);
   }
 
   const banner = T.session(sessionId) + (configPath ? '\n' + T.configFrom(configPath) : '') + '\n';
@@ -149,7 +156,7 @@ if (!store) {
     controller = new AbortController();
     busy = true;
     const result = await runTurn({
-      store, provider, sessionId: sessionId!, cwd: sessionCwd, approve, config, signal: controller.signal,
+      store, provider: getProvider(), sessionId: sessionId!, cwd: sessionCwd, approve, config, runtimePaths: { configPath, dbPath }, signal: controller.signal,
       // ponytail: escaped per piece; an escape split across two pieces still prints as text, never as a control
       onDelta: flag.json ? undefined : (t) => process.stdout.write(visible(t)),
       onEvent: flag.json ? undefined : (type, p) => {
@@ -172,7 +179,7 @@ if (!store) {
     process.exitCode = result.reason === 'done' ? 0 : 2;
   } else if (process.stdin.isTTY && process.stdout.isTTY && !flag.json) {
     process.off('SIGINT', interrupt); // raw mode delivers Ctrl+C as a key; the full-screen chat handles it
-    await runTui(process.stdin, process.stdout, { store, provider, sessionId: sessionId!, cwd: sessionCwd, config });
+    await runTui(process.stdin, process.stdout, { store, provider: provider ??= makeProvider(true), sessionId: sessionId!, cwd: sessionCwd, config, runtimePaths: { configPath, dbPath } });
   } else {
     process.stderr.write(banner);
     rl = createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
@@ -183,7 +190,21 @@ if (!store) {
       const line = (process.stdin.isTTY ? await Promise.race([rl.question(T.prompt).catch(() => '/exit'), closed])
         : (await lines!.next()).value ?? '/exit').trim();
       if (line === '/exit') break;
-      const local = sessionCommand(line, store, cwd, sessionId, provider.model);
+      const escaped = line.startsWith('//');
+      if (line === '/model' || line === '/commands') {
+        process.stderr.write(`${line} is available in the full-screen chat only.\n`);
+        continue;
+      }
+      const chatCommand = handleChatCommand(line, { cwd, configPath, dbPath, config, store, sessionId });
+      if (chatCommand.handled) {
+        process.stderr.write(visible(chatCommand.text ?? '') + '\n');
+        continue;
+      }
+      if (escaped) {
+        await turn(chatCommand.prompt ?? line.slice(1));
+        continue;
+      }
+      const local = sessionCommand(line, store, cwd, sessionId, config.model ?? '');
       if (local) {
         if (local.next) sessionId = local.next;
         process.stderr.write(local.message + '\n');
