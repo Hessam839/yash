@@ -2,10 +2,10 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { anthropic } from '../src/anthropic.ts';
-import { DEFAULTS } from '../src/config.ts';
-import { openai } from '../src/openai.ts';
-import { HttpProvider, ProviderError } from '../src/provider.ts';
+import { anthropic } from '../../src/anthropic.ts';
+import { DEFAULTS } from '../../src/config.ts';
+import { openai } from '../../src/openai.ts';
+import { HttpProvider, ProviderError } from '../../src/provider.ts';
 
 const results = [];
 for (const [api, wire] of Object.entries({ openai, anthropic })) {

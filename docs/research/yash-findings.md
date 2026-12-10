@@ -82,7 +82,7 @@
 | anthropic | offset | `s-21b2bae1` | done | 31 | 5032 | 17314 |
 | anthropic | label | `s-0480f762` | done | 31 | 5053 | 17544 |
 
-- **Retryها** — [نتایج کامل](runs/2026-12-retry.json) و [اسکریپت proxy زنده](../../scripts/measure-gateway-retry.ts). شناسهٔ session در این اسکریپت تولید یا ثبت نمی‌شود؛ بنابراین برای این آزمون‌ها case IDهای زیر، ترکیب `api/status/hint`، شناسهٔ ارجاع‌اند (نه session ID). در هر دو منبع loopback و proxy متصل به gateway، `429` و `503` بدون hint و `400` با `x-should-retry: true` دو تلاش داشتند؛ `429` با `false` یک تلاش داشت. proxy زنده در هر شش مورد retryشده upstream status برابر 200 گرفت و در دو مورد `false` اصلاً upstream را صدا نزد. تأخیرهای ثبت‌شدهٔ retry در proxy زنده: 429 برابر 1578–3022 ms، 503 برابر 833–867 ms، 400 برابر 699–1063 ms. `Retry-After: 1` در تزریق 429 تنظیم شد.
+- **Retryها** — [نتایج کامل](runs/2026-12-retry.json) و [اسکریپت proxy زنده](../../scripts/research/measure-gateway-retry.ts). شناسهٔ session در این اسکریپت تولید یا ثبت نمی‌شود؛ بنابراین برای این آزمون‌ها case IDهای زیر، ترکیب `api/status/hint`، شناسهٔ ارجاع‌اند (نه session ID). در هر دو منبع loopback و proxy متصل به gateway، `429` و `503` بدون hint و `400` با `x-should-retry: true` دو تلاش داشتند؛ `429` با `false` یک تلاش داشت. proxy زنده در هر شش مورد retryشده upstream status برابر 200 گرفت و در دو مورد `false` اصلاً upstream را صدا نزد. تأخیرهای ثبت‌شدهٔ retry در proxy زنده: 429 برابر 1578–3022 ms، 503 برابر 833–867 ms، 400 برابر 699–1063 ms. `Retry-After: 1` در تزریق 429 تنظیم شد.
 
 | Case ID (API / injected status / hint) | loopback: تلاش، backoff ms | proxy+gateway: تلاش، backoff ms؛ upstream |
 |---|---:|---|

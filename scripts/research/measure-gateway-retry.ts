@@ -3,10 +3,10 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { anthropic } from '../src/anthropic.ts';
-import { loadConfig } from '../src/config.ts';
-import { openai } from '../src/openai.ts';
-import { HttpProvider, ProviderError } from '../src/provider.ts';
+import { anthropic } from '../../src/anthropic.ts';
+import { loadConfig } from '../../src/config.ts';
+import { openai } from '../../src/openai.ts';
+import { HttpProvider, ProviderError } from '../../src/provider.ts';
 
 const key = process.env.YASH_API_KEY;
 assert(key, 'Set YASH_API_KEY in the process environment');
