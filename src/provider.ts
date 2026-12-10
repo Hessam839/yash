@@ -168,6 +168,7 @@ export class HttpProvider implements Provider {
     try {
       res = await fetch(this.config.base_url.replace(/\/+$/, '') + this.wire.path, {
         method: 'POST',
+        redirect: 'error', // Do not forward provider credentials to a redirect target.
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         headers: { 'content-type': 'application/json', ...this.wire.headers(this.apiKey) },
         body: JSON.stringify(this.body(messages, tools)),

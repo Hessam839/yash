@@ -24,6 +24,14 @@ const make = (baseUrl: string, extra: Partial<Config> = {}) => new HttpProvider(
 const sse = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
 const delta = (d: unknown, finish_reason: string | null = null) => sse({ choices: [{ index: 0, delta: d, finish_reason }] });
 
+test('provider: completion requests disallow redirects', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url: unknown, _init?: RequestInit) =>
+    new Response(delta({ content: 'ok' }, 'stop'), { headers: { 'content-type': 'text/event-stream' } }));
+  const reply = await make('https://example.invalid/v1').complete([], [], () => {});
+  assert.equal(reply.content, 'ok');
+  assert.equal(fetch.mock.calls[0].arguments[1]?.redirect, 'error');
+});
+
 test('provider: SSE stream with a Persian character split across chunks, tool-call fragments and usage', async () => {
   const stream = Buffer.from(
     delta({ content: 'سلام ' }) + delta({ content: 'دنیا' }) +
