@@ -15,7 +15,7 @@ const file = (content: string) => {
 
 test('config: defaults, then the file, then flags; a BOM is tolerated', () => {
   assert.deepEqual(loadConfig(), DEFAULTS);
-  assert.deepEqual(Object.keys(DEFAULTS), ['provider_name', 'api', 'base_url', 'model', 'max_tokens', 'max_steps', 'repeat_limit', 'max_output_chars',
+  assert.deepEqual(Object.keys(DEFAULTS), ['provider_name', 'api', 'base_url', 'model', 'approval', 'max_tokens', 'max_steps', 'repeat_limit', 'max_output_chars',
     'max_file_bytes', 'max_command_chars', 'shell_timeout_ms', 'max_attempts', 'request_timeout_ms', 'model_context_windows']);
   const path = file('\uFEFF' + JSON.stringify({ provider_name: 'Example Gateway', api: 'anthropic', model: 'مدل', max_steps: 7 }));
   assert.deepEqual(loadConfig(path), { ...DEFAULTS, provider_name: 'Example Gateway', api: 'anthropic', model: 'مدل', max_steps: 7 });
@@ -36,6 +36,9 @@ test('config: fail-closed on unknown keys, wrong types and unreadable files', ()
   bad('{"shell_timeout_ms": null}', /"shell_timeout_ms"/);
   bad('{"model_context_windows":{"m":"8192"}}', /"model_context_windows"/);
   assert.deepEqual(loadConfig(file('{"model_context_windows":{"m":8192}}')).model_context_windows, { m: 8192 });
+  for (const approval of ['ask', 'allow', 'disable']) assert.equal(loadConfig(file(JSON.stringify({ approval }))).approval, approval);
+  bad('{"approval":"always"}', /"approval"/);
+  bad('{"approval":true}', /"approval"/);
   bad('{"model": 5}', /invalid value for "model" in config; expected a string/);
   bad('[]', /the config must be a JSON object/);
   bad('"x"', /the config must be a JSON object/);

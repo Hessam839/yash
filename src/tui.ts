@@ -1,5 +1,6 @@
 // Full-screen chat (sketch C): alternate screen, raw keys, side panel with live metrics. Used only when both ends are a TTY;
 // pipes and --json keep the line mode in src/cli.ts, so agents and scripts never see escape codes.
+import { isApprovalMode } from './config.ts';
 import { runTurn, type RunOpts } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
 import { bodyRows, chatRows, floatingBox, frame, MIN_COLS, MIN_ROWS, width, type Line, type View } from './screen.ts';
@@ -185,7 +186,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           const rows = SCROLL[seq];
           if (commandsOpen()) {
             if (seq === '\x1b') text = '';
-            else if (rows) commandIndex = rows(1) < 0 ? 0 : COMMANDS.length - 1;
+            else if (rows) commandIndex = Math.max(0, Math.min(COMMANDS.length - 1, commandIndex + Math.sign(rows(1))));
           } else if (rows) scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
           continue;
         }
@@ -206,6 +207,14 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           if (line === '/commands') { text = '/'; commandIndex = 0; continue; }
           if (line === '/exit') return restore();
           if (line === '/model') { void openPicker(); continue; }
+          if (/^\/approve(?:\s|$)/.test(line)) {
+            const mode = line.slice('/approve'.length).trim();
+            top = undefined;
+            if (isApprovalMode(mode)) config = { ...config, approval: mode };
+            if (!mode || isApprovalMode(mode)) say({ text: T.approvalMode(config.approval), tone: 'ok' });
+            if (!isApprovalMode(mode)) say({ text: T.approvalUsage, tone: 'dim' });
+            continue;
+          }
           void turn(line);
         } else if (c === '\x7f' || c === '\b') text = [...text].slice(0, -1).join('');
         else if (c >= ' ') text += c;

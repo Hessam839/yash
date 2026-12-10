@@ -115,6 +115,30 @@ test('tui: approval is asked in the chat; "n" or any other key refuses (fail-clo
   await done;
 });
 
+test('tui: /approve changes the policy for subsequent turns without reaching the model', async () => {
+  const write = (path: string): ScriptStep => ({ tool_calls: [{ name: 'write_file', arguments: { path, content: 'x' } }] });
+  const s = session([write('deny.txt'), { content: 'STATUS: DONE' }, write('allow.txt'), { content: 'STATUS: DONE' }]);
+  const t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  const events = () => s.store.events(s.opts.sessionId);
+  try {
+    t.keys('/approve\r');
+    await until(() => plain(t.output.data).includes('Approval mode: ask'), 'initial mode');
+    t.keys('/approve disable\r/approve invalid\rfirst\r');
+    await until(() => events().filter((e) => e.type === 'turn/end').length === 1, 'disabled turn end');
+    assert.equal(existsSync(join(s.cwd, 'deny.txt')), false);
+    t.keys('/approve allow\rsecond\r');
+    await until(() => events().filter((e) => e.type === 'turn/end').length === 2, 'allowed turn end');
+    assert.equal(readFileSync(join(s.cwd, 'allow.txt'), 'utf8'), 'x');
+    assert.deepEqual(events().filter((e) => e.type === 'turn/start').map((e) => e.payload.config.approval), ['disable', 'allow']);
+    assert.deepEqual(events().filter((e) => e.type === 'user/message').map((e) => e.payload.content), ['first', 'second']);
+  } finally {
+    await until(() => { t.keys('/exit\r'); return t.input.listenerCount('data') === 0; }, 'terminal closed');
+    await done;
+    s.store.close();
+  }
+});
+
 test('tui: Ctrl+C cancels a waiting turn and refuses its tool; Ctrl+C when idle quits', async () => {
   const s = session([{ tool_calls: [{ name: 'run_shell', arguments: { command: 'echo hi' } }] }]);
   const t = terminal();

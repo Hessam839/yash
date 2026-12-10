@@ -1,6 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { T } from './text.ts';
 
+const APPROVAL_MODES = ['ask', 'allow', 'disable'] as const;
+export type ApprovalMode = typeof APPROVAL_MODES[number];
+export const isApprovalMode = (value: unknown): value is ApprovalMode => APPROVAL_MODES.some((mode) => mode === value);
+
 // Every tunable of the harness, with its default. UNMEASURED = a guess until phase 2 measures it.
 // The API key is deliberately absent: it lives only in the YASH_API_KEY environment variable.
 export const DEFAULTS = {
@@ -8,6 +12,7 @@ export const DEFAULTS = {
   api: 'openai', // wire protocol: 'openai' | 'anthropic'
   base_url: '', // API root including /v1
   model: '',
+  approval: 'ask' as ApprovalMode,
   max_tokens: 16_000, // UNMEASURED; output cap per reply, sent only by the anthropic wire
   max_steps: 25, // UNMEASURED; model requests per turn
   repeat_limit: 3, // UNMEASURED; identical call+result N times in a row = one nudge, 2N = stop
@@ -36,6 +41,7 @@ export function loadConfig(path?: string, overrides: Record<string, unknown> = {
   const config: Record<string, unknown> = { ...DEFAULTS };
   for (const [key, value] of Object.entries({ ...file, ...overrides })) {
     if (!Object.hasOwn(DEFAULTS, key)) throw new Error(T.configUnknownKey(key));
+    if (key === 'approval' && !isApprovalMode(value)) throw new Error(T.configBadValue(key, APPROVAL_MODES.join(' | ')));
     if (key === 'model_context_windows') {
       if (!value || typeof value !== 'object' || Array.isArray(value) ||
           Object.entries(value).some(([id, n]) => !id.trim() || !Number.isSafeInteger(n) || n < 2)) {

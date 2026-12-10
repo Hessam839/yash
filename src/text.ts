@@ -54,6 +54,9 @@ options: --yes  --json  --session id  --cwd dir  --config file  --db path  --scr
   toolResult: (ok: boolean, chars: number) => `  ${ok ? 'ok' : 'error'} (${chars} chars)`,
   turnEnd: (reason: string, detail: string, steps: number) => `[${REASONS[reason] ?? reason}${detail ? ': ' + detail : ''} | ${steps} steps]`,
   session: (id: string) => `session: ${id}`,
+  approvalMode: (mode: string) => `Approval mode: ${mode}`,
+  approvalUsage: 'Usage: /approve <ask|allow|disable>',
+  approvalNeedsTty: 'Changing approval mode requires terminal input.',
   prompt: '\nyou> ',
   tuiPrompt: 'you> ',
   tuiBusy: 'working... ',
@@ -68,7 +71,7 @@ options: --yes  --json  --session id  --cwd dir  --config file  --db path  --scr
   modelUnknownContext: 'Set model_context_windows in config.',
   modelChanged: (model: string) => `Active model: ${model}`,
   commandTitle: 'Commands | ↑/↓ | Enter | Esc',
-  commandLabels: { '/model': 'Choose model', '/exit': 'Quit chat' },
+  commandLabels: { '/model': 'Choose model', '/exit': 'Quit chat', '/approve': 'Show approval options' },
   tuiHint: 'Enter send | /commands | PgUp/PgDn, arrows or wheel scroll | Ctrl+C cancel turn, or quit when idle | Ctrl+D or /exit quit',
   tuiScrolled: (below: number) => `${below} lines below | PgDn or End: back to the latest | Ctrl+C cancel turn, or quit when idle`,
 };

@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface, type Interface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { anthropic } from './anthropic.ts';
-import { loadConfig, type Config } from './config.ts';
+import { isApprovalMode, loadConfig, type Config } from './config.ts';
 import { Store } from './db.ts';
 import { METRIC_LABELS, REASONS, T, showDate, visible } from './text.ts';
 import { recover, runTurn, startSession } from './loop.ts';
@@ -60,6 +60,7 @@ try {
   fail((e as Error).message);
 }
 if (!Object.hasOwn(WIRES, config.api)) fail(T.configBadValue('api', Object.keys(WIRES).join(' | ')));
+if (flag.yes) config = { ...config, approval: 'allow' };
 
 function openStore(): Store {
   const dbPath = resolve(flag.db ?? join(cwd, '.yash', 'yash.db'));
@@ -131,9 +132,8 @@ if (!store) {
   const interrupt = () => { if (busy) controller.abort(); else process.exit(130); };
   process.on('SIGINT', interrupt);
 
-  // Fail-closed: no --yes and nobody at the keyboard means the tool does not run.
+  // In ask mode, no keyboard means no approval.
   const approve = async (tool: string, args: Record<string, unknown>): Promise<Approval> => {
-    if (flag.yes) return 'allowed';
     if (!process.stdin.isTTY) return 'unavailable';
     rl ??= createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
     const answer = await rl.question(T.approve(tool, visible(JSON.stringify(args, null, 2))));
@@ -176,7 +176,14 @@ if (!store) {
     for (;;) {
       const line = (await Promise.race([rl.question(T.prompt).catch(() => '/exit'), closed])).trim();
       if (line === '/exit') break;
-      if (line) await turn(line);
+      if (/^\/approve(?:\s|$)/.test(line)) {
+        const mode = line.slice('/approve'.length).trim();
+        if (isApprovalMode(mode) && process.stdin.isTTY) config = { ...config, approval: mode };
+        const message = !mode ? T.approvalMode(config.approval) + '\n' + T.approvalUsage
+          : !isApprovalMode(mode) ? T.approvalUsage
+          : process.stdin.isTTY ? T.approvalMode(config.approval) : T.approvalNeedsTty;
+        process.stderr.write(message + '\n');
+      } else if (line) await turn(line);
     }
     rl.close();
   }

@@ -12,7 +12,7 @@ node src/cli.ts run "create a hello file" --script examples/demo.script.json --y
 - هر عضو آرایه یک پاسخ مدل است: `{"content"?: string, "tool_calls"?: [{"name", "arguments"}], "finish_reason"?: string, "usage"?: {"prompt_tokens", "completion_tokens"}, "error"?: string}`.
 - `arguments` اگر رشته باشد همان‌طور فرستاده می‌شود (برای آزمون JSON خراب).
 - `--json`: روی stdout فقط یک خط JSON: `{"session_id","reason","detail","steps","text"}`. بدون `--json` متن مدل روی stdout استریم می‌شود و بقیه روی stderr.
-- `--yes`: تأیید خودکار `write_file` و `run_shell`. بدون آن و بدون ترمینال، این دو ابزار رد می‌شوند (`approval unavailable`).
+- `--yes`: حالت `approval` را روی `allow` می‌گذارد و `write_file` و `run_shell` خودکار تأیید می‌شوند. در حالت پیش‌فرض `ask`، بدون ترمینال این دو ابزار رد می‌شوند (`approval unavailable`).
 
 ## کد خروج
 

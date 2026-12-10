@@ -49,6 +49,27 @@ test('cli: without --yes and without a terminal, a write is denied and the exit 
   assert.equal(JSON.parse(w.yash('metrics', result.session_id, '--json').out).approvals_denied, 1);
 });
 
+test('cli: config controls approvals; --yes overrides disable', () => {
+  for (const [approval, yes, expected] of [['allow', false, 'allowed'], ['disable', false, 'rejected'], ['disable', true, 'allowed']] as const) {
+    const w = workspace([WRITE, { content: 'STATUS: DONE' }]);
+    writeFileSync(w.config, JSON.stringify({ approval }));
+    const run = w.yash('run', 'write', '--script', w.script, '--json', ...(yes ? ['--yes'] : []));
+    assert.equal(run.code, 0, run.err);
+    assert.equal(existsSync(join(w.cwd, 'سلام.txt')), expected === 'allowed');
+    const events = JSON.parse(w.yash('log', JSON.parse(run.out).session_id, '--json').out);
+    assert.equal(events.find((e: any) => e.type === 'tool/result').payload.meta.approval, expected);
+  }
+});
+
+test('cli: piped chat cannot change approval mode', () => {
+  const w = workspace([]);
+  const r = spawnSync(process.execPath, [CLI, 'chat', '--config', w.config, '--cwd', w.cwd, '--script', w.script, '--json'],
+    { input: '/approve allow\n', encoding: 'utf8', timeout: 60_000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /Changing approval mode requires terminal input/);
+  assert.equal(r.stdout, '');
+});
+
 test('cli: human mode streams model text (Persian data included) to stdout and prints English log, metrics and sessions', () => {
   const w = workspace([{ tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] }, { content: 'پوشه یک فایل دارد.\nSTATUS: DONE' }]);
   const run = w.yash('run', 'چه فایل‌هایی هست؟', '--script', w.script);

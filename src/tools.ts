@@ -109,7 +109,10 @@ export async function execute(name: string, argsJson: string, ctx: ToolCtx): Pro
   const bad = validate(tool, args);
   if (bad) return fail(`${bad}; nothing was executed`);
   if (tool.needsApproval) {
-    meta.approval = await Promise.resolve().then(() => ctx.approve(name, args)).catch(() => 'unavailable'); // a failing approver is a denial
+    const mode = ctx.config.approval;
+    meta.approval = mode === 'allow' ? 'allowed' : mode === 'ask'
+      ? await Promise.resolve().then(() => ctx.approve(name, args)).catch(() => 'unavailable')
+      : 'rejected';
     if (meta.approval !== 'allowed') return fail(`approval ${meta.approval}: ${name} was not executed`);
   }
   try {
