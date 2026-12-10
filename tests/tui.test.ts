@@ -220,7 +220,7 @@ test('tui: a resize redraws at the new size and a too-small terminal gets a mess
 });
 
 
-test('tui: /model discovers models and switches request budgets without deleting history', async () => {
+test('tui: discovers startup model budget and switches models without deleting history', async () => {
   const s = session([]);
   const requests: { model: string; max_completion_tokens: number; messages: { content: string }[]; tools: unknown[] }[] = [];
   const catalog: string[] = [];
@@ -229,7 +229,7 @@ test('tui: /model discovers models and switches request budgets without deleting
       catalog.push(req.url!);
       res.end(JSON.stringify(req.url!.includes('after=')
         ? { data: [{ id: 'small', context_window: 4096, max_output_tokens: 256 }, { id: 'unknown' }] }
-        : { data: [{ id: 'big' }], has_more: true, last_id: 'big' }));
+        : { data: [{ id: 'big', context_length: 64_000 }], has_more: true, last_id: 'big' }));
       return;
     }
     const chunks = [];
@@ -238,7 +238,7 @@ test('tui: /model discovers models and switches request budgets without deleting
     res.end('data: {"choices":[{"delta":{"content":"STATUS: DONE"},"finish_reason":"stop"}]}\n\n');
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const config = { ...DEFAULTS, model: 'big', model_context_windows: { big: 64_000 },
+  const config = { ...DEFAULTS, model: 'big',
     base_url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` };
   const provider = new HttpProvider(openai, config, 'test-key');
   const t = terminal();
@@ -261,7 +261,7 @@ test('tui: /model discovers models and switches request budgets without deleting
     assert.match(last(), /> \/model  Choose model/);
     assert.match(last(), /\/exit  Quit chat/);
     assert.match(last(), /Enter send \| \/commands/);
-    assert.deepEqual(catalog, []);
+    await until(() => catalog.length === 2, 'background catalog loaded');
     t.keys('\x1b');
     await until(() => !last().includes('Commands |'), 'Esc closes commands');
     t.keys(old + '\r');

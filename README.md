@@ -62,8 +62,11 @@ npm link         # فرمان yash
 
 `provider_name` is an optional TUI label. When blank or omitted, the header shows the API protocol name.
 
-In full-screen chat, enter `/model` to open the model picker. The first
-non-empty `/models` result is cached until exit. Use
+Full-screen chat loads `/models` in the background at startup and uses the
+active model's limits for the Context gauge. Chat does not wait for discovery;
+if a turn starts first, discovered limits apply to the next turn. Enter
+`/model` to open the picker or retry discovery. The first non-empty result
+is cached until exit. Use
 ↑/↓ and Enter to switch models, or Esc to cancel. Selection lasts until exit.
 Requests reserve output space and drop old conversation from the request when
 needed. Saved history stays intact. If the current turn alone exceeds the

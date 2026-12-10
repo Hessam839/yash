@@ -46,7 +46,10 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   let contextUsage: ContextUsage | undefined;
   // ponytail: cache for this TUI run; add explicit refresh if live catalog changes matter.
   let modelCatalog: ModelInfo[] | undefined;
-  let picker: { abort: AbortController; index: number; models?: ModelInfo[]; error?: string } | undefined;
+  let catalogRequest: Promise<ModelInfo[]> | undefined;
+  const catalogAbort = new AbortController();
+  let startupModel: ModelInfo | undefined;
+  let picker: { index: number; models?: ModelInfo[]; error?: string } | undefined;
   let controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let top: number | undefined; // first chat row shown while scrolled up; undefined follows the newest output
@@ -103,16 +106,28 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   });
 
   const modelNotice = (text: string, tone: Line['tone']) => { top = undefined; say({ text, tone }); };
+  const loadCatalog = () => catalogRequest ??= o.provider.listModels!(catalogAbort.signal).then((models) => {
+    if (models.length) modelCatalog = models;
+    return models;
+  }).finally(() => { catalogRequest = undefined; });
+  const applyStartupModel = () => {
+    if (busy || !startupModel) return;
+    const model = startupModel;
+    startupModel = undefined;
+    if (!catalogAbort.signal.aborted && model.id === o.provider.model && model.context !== 1 && (model.input || model.context)) {
+      o.provider.selectModel!(model);
+    }
+  };
   const openPicker = async () => {
     const { provider } = o;
     if (!provider.listModels || !provider.selectModel) return modelNotice(T.modelUnsupported, 'error');
-    const state = picker = { abort: new AbortController(), index: 0 };
+    const state = picker = { index: 0 };
     draw();
     try {
-      const models = modelCatalog ?? await provider.listModels(state.abort.signal);
+      const models = modelCatalog ?? await loadCatalog();
       if (picker !== state) return;
       if (!models.length) { picker = undefined; return modelNotice(T.modelEmpty, 'error'); }
-      picker.models = modelCatalog = models;
+      picker.models = models;
       picker.index = Math.max(0, models.findIndex((m) => m.id === provider.model));
       draw();
     } catch {
@@ -124,7 +139,6 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   const pickerKey = (key: string) => {
     if (!picker) return;
     if (key === '\x1b' || key === '\x03' || key === '\x04') {
-      picker.abort.abort();
       picker = undefined;
       return;
     }
@@ -145,6 +159,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
         return;
       }
       picker = undefined;
+      startupModel = undefined;
       config = { ...config, model: model.id };
       contextUsage = undefined;
       modelNotice(T.modelChanged(model.id), 'ok');
@@ -171,6 +186,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     }
     say({ text: '', tone: 'plain' });
     busy = false;
+    applyStartupModel();
   };
 
   return new Promise<void>((resolve) => {
@@ -178,6 +194,8 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     const restore = () => {
       if (closed) return;
       closed = true;
+      picker = undefined;
+      catalogAbort.abort();
       clearTimeout(timer);
       input.off('data', onKey);
       output.off('resize', draw);
@@ -240,5 +258,11 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     input.resume();
     output.on('resize', draw);
     draw();
+    if (o.provider.listModels && o.provider.selectModel) {
+      void loadCatalog().then((models) => {
+        startupModel = models.find((model) => model.id === o.provider.model);
+        applyStartupModel();
+      }).catch(() => {}); // discovery is optional; /model can retry
+    }
   });
 }
