@@ -8,6 +8,7 @@
   "scripts": {
     "yash": "node src/cli.ts",
     "test": "node --test",
+    "smoke": "node scripts/smoke.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

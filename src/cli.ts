@@ -7,7 +7,7 @@ import { anthropic } from './anthropic.ts';
 import { isApprovalMode, loadConfig, type Config } from './config.ts';
 import { Store } from './db.ts';
 import { METRIC_LABELS, REASONS, T, showDate, visible } from './text.ts';
-import { recover, runTurn, startSession } from './loop.ts';
+import { recover, runTurn, sessionCommand, startSession } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
 import { openai } from './openai.ts';
 import { HttpProvider, ScriptedProvider, type Wire } from './provider.ts';
@@ -136,8 +136,13 @@ if (!store) {
   const approve = async (tool: string, args: Record<string, unknown>): Promise<Approval> => {
     if (!process.stdin.isTTY) return 'unavailable';
     rl ??= createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
-    const answer = await rl.question(T.approve(tool, visible(JSON.stringify(args, null, 2))));
-    return answer.trim().toLowerCase() === 'y' ? 'allowed' : 'rejected';
+    try {
+      const answer = await rl.question(T.approve(tool, visible(JSON.stringify(args, null, 2))), { signal: controller.signal });
+      return answer.trim().toLowerCase() === 'y' ? 'allowed' : 'rejected';
+    } catch (e) {
+      if (controller.signal.aborted) return 'rejected';
+      throw e;
+    }
   };
 
   const turn = async (input: string) => {
@@ -173,9 +178,21 @@ if (!store) {
     rl = createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
     // At end of input rl.question never settles (Node exits 13 with "unsettled top-level await"); 'close' ends the loop instead.
     const closed = new Promise<string>((r) => rl!.once('close', () => r('/exit')));
+    const lines = process.stdin.isTTY ? undefined : rl[Symbol.asyncIterator]();
     for (;;) {
-      const line = (await Promise.race([rl.question(T.prompt).catch(() => '/exit'), closed])).trim();
+      const line = (process.stdin.isTTY ? await Promise.race([rl.question(T.prompt).catch(() => '/exit'), closed])
+        : (await lines!.next()).value ?? '/exit').trim();
       if (line === '/exit') break;
+      const local = sessionCommand(line, store, cwd, sessionId, provider.model);
+      if (local) {
+        if (local.next) sessionId = local.next;
+        process.stderr.write(local.message + '\n');
+        if (local.loaded && !flag.json) for (const { type, payload } of store.events(sessionId)) {
+          if (type === 'user/message' && !payload.synthetic) process.stdout.write(T.prompt + visible(payload.content) + '\n');
+          if (type === 'assistant/message' && payload.content) process.stdout.write(visible(payload.content) + '\n');
+        }
+        continue;
+      }
       if (/^\/approve(?:\s|$)/.test(line)) {
         const mode = line.slice('/approve'.length).trim();
         if (isApprovalMode(mode) && process.stdin.isTTY) config = { ...config, approval: mode };

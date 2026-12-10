@@ -61,6 +61,27 @@ test('cli: config controls approvals; --yes overrides disable', () => {
   }
 });
 
+test('cli: names and reloads a session locally and rejects cross-workspace loads', () => {
+  const w = workspace([{ content: 'STATUS: DONE' }]);
+  const chat = (cwd: string, input: string) => spawnSync(process.execPath,
+    [CLI, 'chat', '--config', w.config, '--db', join(w.cwd, 'shared.db'), '--cwd', cwd, '--script', w.script, '--json'],
+    { encoding: 'utf8', input, env: { ...process.env, NODE_NO_WARNINGS: '1' } });
+  const run = chat(w.cwd, '/name Project notes\n/save\nfirst\n/new\n/name Project notes\n/load Project notes\n/sessions\n/exit\n');
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stderr, /Saved in SQLite: s-\w+  Project notes/);
+  assert.match(run.stderr, /name is already in use/);
+  assert.match(run.stderr, /Loaded session: s-\w+  Project notes/);
+  assert.equal(run.stdout.trim().split('\n').length, 1);
+  const id = JSON.parse(run.stdout).session_id;
+  const store = new Store(join(w.cwd, 'shared.db'));
+  try { assert.deepEqual(store.events(id).filter(e => e.type === 'user/message').map(e => e.payload.content), ['first']); }
+  finally { store.close(); }
+  const other = chat(workspace([]).cwd, '/load ' + id + '\n/load Project notes\n/exit\n');
+  assert.equal(other.status, 0, other.stderr);
+  assert.match(other.stderr, /session "Project notes" not found/);
+  assert.doesNotMatch(other.stderr, /Loaded session/);
+});
+
 test('cli: piped chat cannot change approval mode', () => {
   const w = workspace([]);
   const r = spawnSync(process.execPath, [CLI, 'chat', '--config', w.config, '--cwd', w.cwd, '--script', w.script, '--json'],
@@ -80,7 +101,7 @@ test('cli: human mode streams model text (Persian data included) to stdout and p
   const id = /session: (s-[0-9a-f]{8})/.exec(run.err)![1];
   const log = w.yash('log', id).out;
   assert.match(log, /^0 {2}\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ {2}system\/message/);
-  assert.match(log, /tool\/result {2}list_dir ok: \.yash\/ script\.json yash\.config\.json/);
+  assert.match(log, /tool\/result {2}list_dir ok: script\.json yash\.config\.json/);
   assert.match(w.yash('metrics', id).out, /steps \(model requests\): 2\n/);
   assert.match(w.yash('sessions').out, new RegExp(`^${id} `));
   assert.equal(JSON.parse(w.yash('log', id, '--json').out)[0].type, 'system/message');
@@ -106,7 +127,7 @@ test('cli: --session continues a session and repairs an interrupted turn first',
 
 test('cli: settings come from the config file; a later --config replaces it and --max-steps wins over both', () => {
   const w = workspace([{ tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] }, { content: 'STATUS: DONE' }]);
-  assert.equal(JSON.parse(w.yash('config').out).max_steps, 25);
+  assert.equal(JSON.parse(w.yash('config').out).max_steps, 150);
   assert.equal(existsSync(join(w.cwd, '.yash')), false); // printing the config creates no database
 
   writeFileSync(w.config, JSON.stringify({ max_steps: 1, model: 'مدل' }));

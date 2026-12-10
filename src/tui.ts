@@ -1,10 +1,11 @@
 // Full-screen chat (sketch C): alternate screen, raw keys, side panel with live metrics. Used only when both ends are a TTY;
 // pipes and --json keep the line mode in src/cli.ts, so agents and scripts never see escape codes.
 import { isApprovalMode } from './config.ts';
-import { runTurn, type RunOpts } from './loop.ts';
+import type { EventType } from './db.ts';
+import { runTurn, sessionCommand, type RunOpts } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
-import { bodyRows, chatRows, floatingBox, frame, MIN_COLS, MIN_ROWS, width, type Line, type View } from './screen.ts';
-import { METRIC_LABELS, T, visible } from './text.ts';
+import { bodyRows, chatRows, composer, floatingBox, frame, MIN_COLS, MIN_ROWS, type Line, type View } from './screen.ts';
+import { METRIC_LABELS, T } from './text.ts';
 import type { Approval } from './tools.ts';
 import type { ContextUsage, ModelInfo } from './types.ts';
 
@@ -18,7 +19,8 @@ export type TermOut = {
 };
 export type TuiOpts = Omit<RunOpts, 'approve' | 'signal' | 'onDelta' | 'onEvent' | 'onContextUsage'>;
 
-const SIDE_KEYS = ['turns', 'steps', 'tool_calls', 'tool_errors', 'approvals_denied', 'prompt_tokens', 'completion_tokens', 'usage_missing'];
+const ACTIVITY_KEYS = ['turns', 'steps', 'tool_calls', 'tool_errors', 'approvals_denied'];
+const TOKEN_KEYS = ['prompt_tokens', 'completion_tokens', 'usage_missing'];
 const COMMANDS = Object.keys(T.commandLabels) as (keyof typeof T.commandLabels)[];
 const FRAME_MS = 16; // at most ~60 redraws a second while a reply streams (Part79)
 const short = (s: string) => { const v = s.replace(/\s+/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
@@ -37,6 +39,10 @@ const ESCAPE = /^\x1b(?:\[[0-?]*[ -/]*[@-~]|O.)?/; // one CSI or SS3 sequence, o
 export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void> {
   const chat: Line[] = [];
   let text = '';
+  let caret = 0; // UTF-16 offset at a code-point boundary
+  let sessionId = o.sessionId;
+  let hasTurn = false;
+  let closed = false;
   let current: Line | null = null; // the assistant line that is streaming
   let pending: ((a: Approval) => void) | null = null;
   let busy = false;
@@ -67,10 +73,13 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     const percent = ratio > 1 ? '>100%' : `~${Math.round(ratio * 100)}%`;
     return { text: T.contextGauge('#'.repeat(filled) + '-'.repeat(10 - filled), percent), tone: ratio > 1 ? 'error' : 'plain' };
   };
-  const side = (): Line[] => {
-    const m = sessionMetrics(o.store, o.sessionId) as unknown as Record<string, number | null>;
-    return [contextLine(), { text: 'session', tone: 'dim' }, { text: o.sessionId, tone: 'plain' }, { text: o.provider.model, tone: 'plain' }, { text: '', tone: 'plain' },
-      ...SIDE_KEYS.map((k): Line => ({ text: `${METRIC_LABELS[k]}: ${m[k] ?? '-'}`, tone: k === 'tool_errors' && m[k] ? 'error' : 'plain' }))];
+  const side = (context: Line): Line[] => {
+    const m = sessionMetrics(o.store, sessionId) as unknown as Record<string, number | null>;
+    const metric = (k: string): Line => ({ text: `${METRIC_LABELS[k]}: ${m[k] ?? '—'}`, tone: k === 'tool_errors' && m[k] ? 'error' : 'plain' });
+    return [{ text: 'SESSION', tone: 'accent' }, { text: o.store.session(sessionId)?.name ?? sessionId, tone: 'plain' }, context,
+      { text: T.approvalMode(config.approval), tone: 'plain' }, { text: '', tone: 'plain' },
+      { text: 'ACTIVITY', tone: 'accent' }, ...ACTIVITY_KEYS.map(metric), { text: '', tone: 'plain' },
+      { text: 'TOKENS', tone: 'accent' }, ...TOKEN_KEYS.map(metric)];
   };
   const pickerRows = (rows: number): string[] => {
     if (!picker) return [];
@@ -87,16 +96,21 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     const { columns: cols, rows } = output;
     if (top !== undefined && top >= lastTop()) top = undefined; // a resize can make the whole chat fit
     const below = top === undefined ? 0 : chatRows(chat, cols) - top - bodyRows(cols, rows);
-    const view: View = { head: ` YASH | ${o.sessionId} | ${config.provider_name.trim() || o.provider.api} | ${o.provider.model} | ${o.cwd}`, side: side(), chat, top,
-      hint: below > 0 ? T.tuiScrolled(below) : T.tuiHint, input: (pending ? T.tuiApprove : busy ? T.tuiBusy : T.tuiPrompt) + text };
+    const context = contextLine();
+    const view: View = { head: `${o.provider.model}  ·  ${config.provider_name.trim() || o.provider.api}  ·  ${o.cwd}`,
+      side: side(context), summary: `${context.text}  ·  ${config.approval}`, chat, top,
+      hint: pending ? T.tuiApprovalHint : below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint,
+      input: pending ? T.tuiApprove : busy ? T.tuiBusy : T.tuiPrompt + text, inputCursor: pending || busy ? undefined : T.tuiPrompt.length + caret, inputTone: pending ? 'ask' : busy ? 'dim' : 'plain' };
     const lines = frame(view, cols, rows);
     const box = picker ? pickerRows(rows) : commandsOpen() ? [T.commandTitle,
       ...COMMANDS.map((cmd, i) => (i === commandIndex ? '> ' : '  ') + cmd + '  ' + T.commandLabels[cmd])] : undefined;
     // Synchronized output (DEC 2026): terminals that know it show the frame at once; the rest ignore the mode.
+    const cursor = box || cols < MIN_COLS || rows < MIN_ROWS ? '\x1b[?25l' :
+      `\x1b[${rows - 1};${composer(view.input, cols, view.inputCursor).column}H\x1b[?25h`;
     output.write('\x1b[?2026h' + lines.map((l, i) => `\x1b[${i + 1};1H${l}`).join('') +
-      (box ? floatingBox(box, cols, rows) : '') + `\x1b[${rows - 1};${Math.min(width(visible(view.input)) + 1, cols)}H\x1b[?2026l`);
+      (box ? floatingBox(box, cols, rows) : '') + cursor + '\x1b[?2026l');
   };
-  const draw = () => { timer ??= setTimeout(paint, FRAME_MS); };
+  const draw = () => { if (!closed) timer ??= setTimeout(paint, FRAME_MS); };
   const say = (line: Line) => { current = null; chat.push(line); draw(); };
 
   const approve = (tool: string, args: Record<string, unknown>) => new Promise<Approval>((resolve) => {
@@ -166,31 +180,47 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     }
   };
 
+  const entry = (type: EventType, p: any) => {
+    if (type === 'user/message' && !p.synthetic) {
+      if (hasTurn) say({ text: T.turnDivider, tone: 'dim' });
+      hasTurn = true;
+      say({ text: T.tuiPrompt + p.content, tone: 'accent' });
+    }
+    if (type === 'assistant/message' || type === 'assistant/attempt') {
+      if (!current && p.content) say({ text: T.assistantEntry + p.content, tone: 'plain' });
+      current = null;
+    }
+    if (type === 'tool/call') say({ text: T.toolCall(p.name, short(p.arguments)).trimStart(), tone: 'tool' });
+    if (type === 'tool/result') say({ text: T.tuiToolResult(p.name, !p.is_error, p.content.length) + (p.is_error ? ': ' + short(p.content) : ''), tone: p.is_error ? 'error' : 'ok' });
+    if (type === 'turn/end') say({ text: T.turnEnd(p.reason, p.detail, p.steps), tone: p.reason === 'done' ? 'ok' : 'error' });
+  };
+  const loadChat = () => {
+    chat.length = 0;
+    hasTurn = false;
+    top = undefined;
+    current = null;
+    contextUsage = undefined;
+    for (const { type, payload } of o.store.events(sessionId)) entry(type, payload);
+  };
+
   const turn = async (prompt: string) => {
     busy = true;
     controller = new AbortController();
-    say({ text: T.tuiPrompt + prompt, tone: 'plain' });
     try {
-      const r = await runTurn({
-        ...o, config, approve, signal: controller.signal,
+      await runTurn({
+        ...o, sessionId, config, approve, signal: controller.signal,
         onContextUsage: (usage) => { contextUsage = usage; draw(); },
-        onDelta: (t) => { if (!current) chat.push((current = { text: '', tone: 'plain' })); current.text += t; draw(); },
-        onEvent: (type, p) => {
-          if (type === 'tool/call') say({ text: `> tool ${p.name} ${short(p.arguments)}`, tone: 'tool' });
-          if (type === 'tool/result') say({ text: T.toolResult(!p.is_error, p.content.length) + (p.is_error ? ': ' + short(p.content) : ''), tone: p.is_error ? 'error' : 'ok' });
-        },
+        onDelta: (t) => { if (!current) chat.push((current = { text: T.assistantEntry, tone: 'plain' })); current.text += t; draw(); },
+        onEvent: entry,
       }, prompt);
-      say({ text: T.turnEnd(r.reason, r.detail, r.steps), tone: r.reason === 'done' ? 'ok' : 'error' });
     } catch (e) {
       say({ text: 'error: ' + (e instanceof Error ? e.message : String(e)), tone: 'error' });
     }
-    say({ text: '', tone: 'plain' });
     busy = false;
     applyStartupModel();
   };
 
   return new Promise<void>((resolve) => {
-    let closed = false;
     const restore = () => {
       if (closed) return;
       closed = true;
@@ -200,11 +230,20 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       input.off('data', onKey);
       output.off('resize', draw);
       process.off('exit', restore);
-      output.write('\x1b[?1007l\x1b[?25h\x1b[?1049l');
-      input.setRawMode(false);
-      input.pause();
-      resolve();
+      process.off('SIGTERM', terminate);
+      process.off('SIGHUP', hangup);
+      try { output.write('\x1b[?1007l\x1b[?25h\x1b[?1049l'); }
+      catch { /* Broken output must not keep input in raw mode. */ }
+      finally {
+        input.setRawMode(false);
+        input.pause();
+        resolve();
+      }
     };
+    const terminate = () => { try { restore(); } finally { process.exit(143); } };
+    const hangup = () => { try { restore(); } finally { process.exit(129); } };
+    const left = () => caret - (caret > 1 && text.charCodeAt(caret - 1) >= 0xdc00 && text.charCodeAt(caret - 1) <= 0xdfff ? 2 : caret ? 1 : 0);
+    const right = () => caret + (text.codePointAt(caret)! > 0xffff ? 2 : caret < text.length ? 1 : 0);
     const onKey = (chunk: string) => {
       for (let i = 0; i < chunk.length;) {
         if (chunk[i] === '\x1b') { // scroll keys; any other sequence (function keys) is skipped whole, never typed
@@ -213,9 +252,14 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           if (picker) { pickerKey(seq); continue; }
           const rows = SCROLL[seq];
           if (commandsOpen()) {
-            if (seq === '\x1b') text = '';
+            if (seq === '\x1b') { text = ''; caret = 0; }
             else if (rows) commandIndex = Math.max(0, Math.min(COMMANDS.length - 1, commandIndex + Math.sign(rows(1))));
-          } else if (rows) scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
+          } else if (!busy && (seq === '\x1b[D' || seq === '\x1bOD')) caret = left();
+          else if (!busy && (seq === '\x1b[C' || seq === '\x1bOC')) caret = right();
+          else if (!busy && seq === '\x1b[3~') text = text.slice(0, caret) + text.slice(right());
+          else if (!busy && text && rows?.(1) === -Infinity) caret = 0;
+          else if (!busy && text && rows?.(1) === Infinity) caret = text.length;
+          else if (rows) scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
           continue;
         }
         const c = String.fromCodePoint(chunk.codePointAt(i)!);
@@ -232,7 +276,8 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           const line = commandsOpen() ? COMMANDS[commandIndex] : text.trim();
           if (busy || !line) continue;
           text = '';
-          if (line === '/commands') { text = '/'; commandIndex = 0; continue; }
+          caret = 0;
+          if (line === '/commands') { text = '/'; caret = 1; commandIndex = 0; continue; }
           if (line === '/exit') return restore();
           if (line === '/model') { void openPicker(); continue; }
           if (/^\/approve(?:\s|$)/.test(line)) {
@@ -243,13 +288,26 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
             if (!isApprovalMode(mode)) say({ text: T.approvalUsage, tone: 'dim' });
             continue;
           }
-          void turn(line);
-        } else if (c === '\x7f' || c === '\b') text = [...text].slice(0, -1).join('');
-        else if (c >= ' ') text += c;
+          const local = sessionCommand(line, o.store, o.cwd, sessionId, o.provider.model);
+          if (local) {
+            if (local.next) { sessionId = local.next; loadChat(); }
+            top = undefined;
+            say({ text: local.message, tone: 'accent' });
+          } else void turn(line);
+        } else if (!busy && (c === '\x7f' || c === '\b')) {
+          const start = left();
+          text = text.slice(0, start) + text.slice(caret);
+          caret = start;
+        } else if (!busy && c >= ' ') {
+          text = text.slice(0, caret) + c + text.slice(caret);
+          caret += c.length;
+        }
         if (commandsOpen()) commandIndex = 0;
       }
       draw();
     };
+    process.once('SIGTERM', terminate);
+    process.once('SIGHUP', hangup);
     process.once('exit', restore); // a crash still gives the user their terminal back
     output.write('\x1b[?1049h\x1b[?1007h\x1b[2J');
     input.setRawMode(true);
@@ -257,6 +315,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     input.on('data', onKey);
     input.resume();
     output.on('resize', draw);
+    loadChat();
     draw();
     if (o.provider.listModels && o.provider.selectModel) {
       void loadCatalog().then((models) => {

@@ -11,12 +11,12 @@ import { Store } from '../src/db.ts';
 import { startSession } from '../src/loop.ts';
 import { HttpProvider, ScriptedProvider, type ScriptStep } from '../src/provider.ts';
 import { openai } from '../src/openai.ts';
-import { MIN_COLS, MIN_ROWS, SIDE_WIDTH, bodyRows, chatRows, fit, frame, width, wrap, type View } from '../src/screen.ts';
+import { MIN_COLS, MIN_ROWS, SIDE_WIDTH, bodyRows, chatRows, composer, fit, frame, width, wrap, type View } from '../src/screen.ts';
 import { runTui } from '../src/tui.ts';
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 const VIEW: View = {
-  head: ' YASH | s-1 | scripted | /w',
+  head: 'scripted  ·  /w', summary: 'turns: 1 · tool errors: 1',
   side: [{ text: 'turns: 1', tone: 'plain' }, { text: 'tool errors: 1', tone: 'error' }],
   chat: [{ text: 'you> hello', tone: 'plain' }, { text: '> tool list_dir {"path":"."}', tone: 'tool' }, { text: 'a'.repeat(300), tone: 'plain' }],
   input: 'you> ', hint: 'Enter send',
@@ -29,16 +29,26 @@ test('screen: every row is exactly the terminal width, at every size and layout'
     for (const l of lines) assert.equal(width(plain(l)), cols, `${cols}x${rows}: "${plain(l)}"`);
   }
   const wide = frame(VIEW, 120, 30).map(plain);
-  assert.ok(wide.slice(1, -3).every((l) => l[SIDE_WIDTH] === '│'), 'the divider stays in one column');
-  assert.match(wide[1], /^turns: 1/);
+  assert.ok(wide.slice(1, -3).every((l) => l[120 - SIDE_WIDTH - 1] === '│'), 'the divider stays in one column');
+  assert.match(wide[0], /^  YASH  scripted/);
+  assert.match(wide[1], /^  you> hello.*│  turns: 1/);
   const narrow = frame(VIEW, 60, 15).map(plain);
-  assert.match(narrow[1], /^turns: 1 \| tool errors: 1/); // the side panel collapses into one row
+  assert.match(narrow[1], /^  turns: 1 · tool errors: 1/); // the side panel collapses into one row
   assert.match(frame(VIEW, 30, 8).map(plain)[0], /^terminal too small/);
+});
+
+test('screen: empty chat offers a next step and long composer keeps its cursor inside the gutter', () => {
+  const input = 'you> ' + 'x'.repeat(80) + 'e\u0301';
+  const lines = frame({ ...VIEW, chat: [], input }, MIN_COLS, MIN_ROWS).map(plain);
+  assert.ok(lines.some((line) => line.includes('Start a conversation')));
+  assert.match(lines.at(-2)!, /^  …x+e\u0301  $/u);
+  assert.equal(composer(input, MIN_COLS).column, MIN_COLS - 1);
+  assert.equal(composer('you> e\u0301', MIN_COLS).column, 9);
 });
 
 test('screen: newest chat lines stay at the bottom; text is wrapped, cut and made safe', () => {
   const lines = frame({ ...VIEW, chat: Array.from({ length: 50 }, (_, i) => ({ text: `line ${i}`, tone: 'plain' as const })) }, 80, 24).map(plain);
-  assert.match(lines.at(-4)!, /│line 49 /);
+  assert.match(lines.at(-4)!, /  line 49 /);
   assert.deepEqual(wrap('abcdef\nxy', 4), ['abcd', 'ef', 'xy']);
   assert.deepEqual(wrap('\x1b[2Jboom', 40), ['\\u001b[2Jboom']); // model output cannot send escape codes
   assert.equal(fit('abcdef', 4), 'abc…');
@@ -51,10 +61,10 @@ test('screen: a fixed top row shows older chat lines; it is clamped to the chat'
   assert.equal(bodyRows(80, 24), 20);
   assert.equal(chatRows(v.chat, 80), 50);
   const mid = frame({ ...v, top: 20 }, 80, 24).map(plain);
-  assert.match(mid[1], /│line 20 /);
-  assert.match(mid.at(-4)!, /│line 39 /);
-  assert.match(frame({ ...v, top: -5 }, 80, 24).map(plain)[1], /│line 0 /);
-  assert.match(frame({ ...v, top: 999 }, 80, 24).map(plain).at(-4)!, /│line 49 /);
+  assert.match(mid[1], /  line 20 /);
+  assert.match(mid.at(-4)!, /  line 39 /);
+  assert.match(frame({ ...v, top: -5 }, 80, 24).map(plain)[1], /  line 0 /);
+  assert.match(frame({ ...v, top: 999 }, 80, 24).map(plain).at(-4)!, /  line 49 /);
 });
 
 function terminal(cols = 100, rows = 30) {
@@ -73,6 +83,63 @@ async function until(check: () => boolean, what: string) {
   assert.ok(check(), `timed out waiting for: ${what}`);
 }
 
+test('tui: SIGTERM and SIGHUP restore the terminal even if output fails', async (ctx) => {
+  const exit = ctx.mock.method(process, 'exit', () => undefined);
+  for (const [signal, code] of [['SIGTERM', 143], ['SIGHUP', 129]] as const) {
+    const s = session([]);
+    const t = terminal();
+    const before = process.listenerCount(signal);
+    const done = runTui(t.input, t.output, s.opts);
+    const write = t.output.write.bind(t.output);
+    t.output.write = (value) => { write(value); throw Error('output disconnected'); };
+    process.listeners(signal).at(-1)!(signal);
+    await done;
+    assert.equal(exit.mock.calls.at(-1)?.arguments[0], code);
+    assert.match(t.output.data, /\x1b\[\?1049l$/);
+    assert.deepEqual(t.input.raw, [true, false]);
+    assert.equal(process.listenerCount(signal), before);
+    s.store.close();
+  }
+});
+
+test('tui: edit a draft before submitting', async () => {
+  const s = session([{ content: 'STATUS: DONE' }]);
+  const t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  t.keys('a😀c\x1b[D\x7fb\x1b[H\x1b[C\x1b[3~B\x1b[F!');
+  await until(() => plain(t.output.data).includes('you> aBc!'), 'edited draft');
+  assert.equal(s.store.events(s.opts.sessionId).length, 1);
+  t.keys('\r');
+  await until(() => plain(t.output.data).includes('[done | 1 steps]'), 'turn ended');
+  assert.equal(s.store.events(s.opts.sessionId).find(e => e.type === 'user/message')?.payload.content, 'aBc!');
+  t.keys('/exit\r');
+  await done;
+  s.store.close();
+});
+
+test('tui: loaded and live transcripts group turns, streamed replies and tools', async () => {
+  const s = session([{ content: 'one\nSTATUS: DONE' }, { tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] },
+    { content: 'two\nSTATUS: DONE' }]);
+  const t = terminal(100, 40);
+  const done = runTui(t.input, t.output, s.opts);
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  t.keys('/name first\rfirst\r');
+  await until(() => last().includes('assistant> one'), 'first reply');
+  t.keys('second\r');
+  await until(() => last().includes('[done | 2 steps]'), 'second turn');
+  const group = /you> first.*assistant> one.*────────────────────────.*you> second.*> tool list_dir.*assistant> two/s;
+  assert.match(last(), group);
+  assert.equal(last().match(/assistant>/g)?.length, 2);
+  assert.equal(last().match(/─{24}(?!─)/g)?.length, 2); // one turn divider and one composer border
+  t.keys('/new\r/load first\r');
+  await until(() => last().includes('Loaded session:'), 'session loaded');
+  assert.match(last(), group);
+  assert.equal(last().match(/assistant>/g)?.length, 2);
+  t.keys('/exit\r');
+  await done;
+  s.store.close();
+});
+
 test('tui: a turn streams into the chat, the side panel counts it, and the terminal is restored on /exit', async () => {
   const s = session([{ tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] }, { content: 'Two files.\nSTATUS: DONE', usage: { prompt_tokens: 50, completion_tokens: 7 } }]);
   const t = terminal();
@@ -83,7 +150,7 @@ test('tui: a turn streams into the chat, the side panel counts it, and the termi
   await until(() => plain(t.output.data).includes('input tokens: 50'), 'side panel update');
   assert.match(plain(t.output.data), /Context: no estimate/);
   const screen = plain(t.output.data);
-  for (const part of ['| Example Gateway | scripted |', 'you> list files', '> tool list_dir', 'ok (', 'Two files.', 'STATUS: DONE', 'tool calls: 1', '\x1b[?2026h'].map(plain))
+  for (const part of ['scripted  ·  Example Gateway  ·', 'you> list files', '> tool list_dir', 'ok (', 'Two files.', 'STATUS: DONE', 'tool calls: 1', '\x1b[?2026h'].map(plain))
     assert.ok(screen.includes(part) || t.output.data.includes(part), part);
   t.keys('/exit\r');
   await done;
@@ -158,7 +225,7 @@ test('tui: Ctrl+C cancels a waiting turn and refuses its tool; Ctrl+C when idle 
 test('tui: a long reply can be scrolled with PgUp/PgDn, arrows (= mouse wheel) and Home/End', async () => {
   const long = Array.from({ length: 80 }, (_, i) => `row ${i}`).join('\n');
   const s = session([{ content: long + '\nSTATUS: DONE' }]);
-  const t = terminal(100, 30); // 26 chat rows; the chat is 84 rows: prompt, 80 rows, STATUS, turn end, blank
+  const t = terminal(100, 30); // 26 chat rows; the chat is 83 rows: prompt, 80 reply rows, STATUS, turn end
   const done = runTui(t.input, t.output, s.opts);
   assert.match(t.output.data, /\x1b\[\?1007h/); // alternate scroll: the terminal sends the wheel as arrow keys, text selection keeps working
   t.keys('long\r');
@@ -168,13 +235,13 @@ test('tui: a long reply can be scrolled with PgUp/PgDn, arrows (= mouse wheel) a
     t.keys(keys);
     await until(() => top.test(last()) && bottom.test(last()), what);
   };
-  await step('\x1b[5~', 'page up (25 rows)', /│row 32 /, /│row 57 /);
+  await step('\x1b[5~', 'page up (25 rows)', /  row 31 /, /  row 56 /);
   assert.match(last(), /25 lines below/);
-  await step('\x1b[A\x1b[A', 'two arrows in one chunk (3 rows each, one wheel notch)', /│row 26 /, /│row 51 /);
-  await step('\x1b[H', 'Home', /│you> long /, /│row 24 /);
-  await step('\x1b[B\x1b[B\x1b[B', 'three arrows down', /│row 8 /, /│row 33 /);
-  await step('\x1b[6~', 'page down', /│row 33 /, /│row 58 /);
-  await step('\x1b[F', 'End', /│row 57 /, /│\[done \| 1 steps\]/);
+  await step('\x1b[A\x1b[A', 'two arrows in one chunk (3 rows each, one wheel notch)', /  row 25 /, /  row 50 /);
+  await step('\x1b[H', 'Home', /  you> long /, /  row 24 /);
+  await step('\x1b[B\x1b[B\x1b[B', 'three arrows down', /  row 8 /, /  row 33 /);
+  await step('\x1b[6~', 'page down', /  row 33 /, /  row 58 /);
+  await step('\x1b[F', 'End', /  row 56 /, /  \[done \| 1 steps\]/);
   assert.doesNotMatch(last(), /lines below/);
   t.keys('/exit\r');
   await done;
@@ -192,17 +259,17 @@ test('tui: while scrolled up, new output does not move the view, and scroll keys
   t.keys('go\r');
   await until(() => last().includes('[y/N] '), 'approval waits');
   t.keys('\x1b[5~');
-  await until(() => /│a19 /.test(last()) && /│a44 /.test(last()), 'scrolled into the first reply');
+  await until(() => /  a19 /.test(last()) && /  a44 /.test(last()), 'scrolled into the first reply');
   assert.equal(existsSync(join(s.cwd, 'x.txt')), false);
   assert.match(last(), /\[y\/N\] /); // PgUp was a scroll, not a "no"
   t.keys('y');
   await until(() => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/end').length === 2, 'second turn');
   await until(() => !last().includes('[y/N] '), 'repaint after the turn');
-  assert.match(last(), /│a19 /);
-  assert.match(last(), /│a44 /);
-  assert.doesNotMatch(last(), /│second /);
+  assert.match(last(), /  a19 /);
+  assert.match(last(), /  a44 /);
+  assert.doesNotMatch(last(), /  assistant> second /);
   t.keys('\x1b[F');
-  await until(() => /│second /.test(last()), 'End shows the new reply');
+  await until(() => /  assistant> second /.test(last()), 'End shows the new reply');
   t.keys('/exit\r');
   await done;
 });

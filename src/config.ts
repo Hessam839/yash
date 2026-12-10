@@ -14,9 +14,10 @@ export const DEFAULTS = {
   model: '',
   approval: 'ask' as ApprovalMode,
   max_tokens: 16_000, // UNMEASURED; output cap per reply, sent only by the anthropic wire
-  max_steps: 25, // UNMEASURED; model requests per turn
+  max_steps: 150, // UNMEASURED; model requests per turn
   repeat_limit: 3, // UNMEASURED; identical call+result N times in a row = one nudge, 2N = stop
   max_output_chars: 20_000, // UNMEASURED; tool output shown to the model
+  max_stream_chars: 1_000_000, // UNMEASURED; combined shell output before stopping the command
   max_file_bytes: 1_000_000, // read_file refuses larger files
   max_command_chars: 2_000, // longer shell commands are denied, never truncated for display
   shell_timeout_ms: 300_000, // UNMEASURED

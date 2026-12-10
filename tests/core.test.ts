@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULTS } from '../src/config.ts';
@@ -43,6 +43,7 @@ test('text: UTC date display, visible bidi controls, ZWNJ kept', () => {
 
 test('tools: write, read and list stay inside the workspace', async () => {
   const cwd = tmp();
+  assert.equal((await execute('read_file', '{"path":"missing.txt"}', ctx(cwd))).content, 'ENOENT: missing.txt');
   const w = await execute('write_file', JSON.stringify({ path: 'پوشه/a.txt', content: 'درود' }), ctx(cwd));
   assert.equal(w.is_error, false);
   assert.equal(w.meta.approval, 'allowed');
@@ -63,6 +64,16 @@ test('tools: write, read and list stay inside the workspace', async () => {
   assert.deepEqual(readdirSync(cwd), ['پوشه']);
 });
 
+test('tools: Windows device names are refused', async () => {
+  const cwd = tmp();
+  for (const [tool, path] of [['read_file', 'CON'], ['read_file', 'NUL '], ['write_file', 'a/nul.txt'], ['list_dir', 'aux'], ['list_dir', 'a/PRN/x'], ['read_file', 'COM9.txt'], ['read_file', 'LPT¹:stream']]) {
+    const r = await execute(tool, JSON.stringify({ path, content: 'x' }), ctx(cwd));
+    assert.equal(r.is_error, true);
+    assert.match(r.content, /device name/, path);
+  }
+  assert.deepEqual(readdirSync(cwd), []);
+});
+
 test('tools: limits come from the config, and the config file is write-protected', async () => {
   const cwd = tmp();
   const small = { ...ctx(cwd), config: { ...DEFAULTS, max_output_chars: 4, max_file_bytes: 30, max_command_chars: 10 } };
@@ -70,7 +81,12 @@ test('tools: limits come from the config, and the config file is write-protected
   const cut = await execute('read_file', '{"path":"a.txt"}', small);
   assert.equal(cut.content, '0123\n[+6 chars not shown]');
   assert.deepEqual([cut.meta.kept_chars, cut.meta.total_chars], [4, 10]);
-  await execute('write_file', JSON.stringify({ path: 'b.txt', content: 'x'.repeat(31) }), small);
+  writeFileSync(join(cwd, 'b.txt'), 'original');
+  const over = await execute('write_file', JSON.stringify({ path: 'b.txt', content: 'é'.repeat(16) }), small);
+  assert.equal(over.is_error, true);
+  assert.match(over.content, /larger than 30 bytes/);
+  assert.equal(readFileSync(join(cwd, 'b.txt'), 'utf8'), 'original');
+  writeFileSync(join(cwd, 'b.txt'), 'x'.repeat(31));
   assert.match((await execute('read_file', '{"path":"b.txt"}', small)).content, /larger than 30 bytes/);
   assert.match((await execute('run_shell', '{"command":"echo 12345678"}', small)).content, /longer than 10 chars/);
   for (const path of ['yash.config.json', 'Yash.Config.JSON', './yash.config.json']) {
@@ -100,6 +116,48 @@ test('tools: approval is fail-closed (CT-09, CT-10)', async () => {
   assert.equal(existsSync(join(cwd, 'a.txt')), false);
 });
 
+test('tools: edit_file replaces one exact match without changing other bytes', async (t) => {
+  const cwd = tmp();
+  const outside = tmp();
+  t.after(() => { rmSync(cwd, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); });
+  const path = join(cwd, 'file.txt');
+  const before = '\uFEFFسلام\r\nold\r\nrepeat repeat\r\n';
+  writeFileSync(path, before);
+  const edit = (old_text: string, new_text: string, file = 'file.txt', context = ctx(cwd)) =>
+    execute('edit_file', JSON.stringify({ path: file, old_text, new_text }), context);
+
+  const result = await edit('old', '$& تازه');
+  assert.equal(result.is_error, false, result.content);
+  assert.equal(result.meta.approval, 'allowed');
+  const after = before.replace('old', () => '$& تازه');
+  assert.equal(readFileSync(path, 'utf8'), after);
+  assert.match((await edit('repeat', 'x')).content, /more than once/);
+  assert.match((await edit('missing', 'x')).content, /not found/);
+  assert.match((await edit('', 'x')).content, /must not be empty/);
+  assert.match((await edit('old', 'x', 'missing.txt')).content, /ENOENT/);
+  assert.match((await edit('repeat repeat', '', 'file.txt', ctx(cwd, 'rejected'))).content, /approval rejected/);
+  const limited = { ...ctx(cwd), config: { ...DEFAULTS, max_file_bytes: Buffer.byteLength(after) } };
+  assert.match((await edit('repeat repeat', 'é'.repeat(20), 'file.txt', limited)).content, /larger than/);
+  assert.equal(readFileSync(path, 'utf8'), after);
+  assert.equal(existsSync(join(cwd, 'missing.txt')), false);
+
+  const invalid = Buffer.from([0xff, 0x78]);
+  writeFileSync(join(cwd, 'binary.txt'), invalid);
+  assert.match((await edit('x', 'y', 'binary.txt')).content, /UTF-8/i);
+  assert.match((await edit('old', 'x', path)).content, /relative file path/);
+  assert.deepEqual(readFileSync(join(cwd, 'binary.txt')), invalid);
+  writeFileSync(join(outside, 'file.txt'), 'old');
+  symlinkSync(outside, join(cwd, 'outside'), 'junction');
+  assert.match((await edit('old', 'x', 'outside/file.txt')).content, /escapes the workspace/);
+  assert.equal(readFileSync(join(outside, 'file.txt'), 'utf8'), 'old');
+  mkdirSync(join(cwd, '.git'));
+  writeFileSync(join(cwd, '.git', 'config'), 'old');
+  symlinkSync(join(cwd, '.git'), join(cwd, 'alias'), 'junction');
+  assert.match((await edit('old', 'x', 'alias/config')).content, /not allowed/);
+  assert.equal((await edit('repeat repeat', '')).is_error, false);
+  assert.equal(readFileSync(path, 'utf8'), after.replace('repeat repeat', ''));
+});
+
 test('tools: run_shell reports exit code, keeps Persian, caps output, kills on timeout, hides secrets', async () => {
   const cwd = tmp();
   const ok = await execute('run_shell', '{"command":"echo سلام"}', ctx(cwd));
@@ -125,6 +183,32 @@ test('tools: run_shell reports exit code, keeps Persian, caps output, kills on t
   assert.match(env.content, /undefined/);
   const long = await execute('run_shell', JSON.stringify({ command: 'echo ' + 'x'.repeat(3000) }), ctx(cwd));
   assert.match(long.content, /longer than/);
+});
+
+test('tools: run_shell stops a command that floods output', async () => {
+  const cwd = tmp();
+  const config = { ...DEFAULTS, max_stream_chars: 10_000, shell_timeout_ms: 10_000 };
+  const start = Date.now();
+  const r = await execute('run_shell', JSON.stringify({ command: "node -e \"for(let i=0;i<5000;i++) require('node:fs').writeSync(i%2+1,'x'.repeat(1000)); setTimeout(()=>{},10000)\"" }), { ...ctx(cwd), config });
+  assert.ok(Date.now() - start < 5000);
+  assert.equal(r.is_error, true);
+  assert.equal(r.meta.stream_capped, true);
+  assert.equal(r.meta.timed_out, false);
+  assert.match(r.content, /^exit_code: stopped\noutput limit reached; command stopped\n/);
+});
+
+test('tools: the harness state folder is hidden', async () => {
+  const cwd = tmp();
+  const state = join(cwd, '.yash');
+  mkdirSync(state);
+  writeFileSync(join(state, 'yash.db'), 'private');
+  symlinkSync(state, join(cwd, 'alias'), 'junction');
+  assert.doesNotMatch((await execute('list_dir', '{"path":"."}', ctx(cwd))).content, /\.yash/);
+  for (const [tool, path] of [['list_dir', '.yash'], ['read_file', '.yash/yash.db'], ['read_file', '.YASH. /yash.db'], ['read_file', '.yash:stream'], ['list_dir', 'alias'], ['read_file', 'alias/yash.db']]) {
+    const r = await execute(tool, JSON.stringify({ path }), ctx(cwd));
+    assert.equal(r.is_error, true, path);
+    assert.match(r.content, /harness state/, path);
+  }
 });
 
 test('metrics: every number comes from the event log', () => {

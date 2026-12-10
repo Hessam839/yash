@@ -12,7 +12,7 @@ node src/cli.ts run "create a hello file" --script examples/demo.script.json --y
 - هر عضو آرایه یک پاسخ مدل است: `{"content"?: string, "tool_calls"?: [{"name", "arguments"}], "finish_reason"?: string, "usage"?: {"prompt_tokens", "completion_tokens"}, "error"?: string}`.
 - `arguments` اگر رشته باشد همان‌طور فرستاده می‌شود (برای آزمون JSON خراب).
 - `--json`: روی stdout فقط یک خط JSON: `{"session_id","reason","detail","steps","text"}`. بدون `--json` متن مدل روی stdout استریم می‌شود و بقیه روی stderr.
-- `--yes`: حالت `approval` را روی `allow` می‌گذارد و `write_file` و `run_shell` خودکار تأیید می‌شوند. در حالت پیش‌فرض `ask`، بدون ترمینال این دو ابزار رد می‌شوند (`approval unavailable`).
+- `--yes`: حالت `approval` را روی `allow` می‌گذارد و `write_file`، `edit_file` و `run_shell` خودکار تأیید می‌شوند. در حالت پیش‌فرض `ask`، بدون ترمینال این ابزارها رد می‌شوند (`approval unavailable`).
 
 ## کد خروج
 
@@ -57,16 +57,20 @@ node src/cli.ts config                                      # کانفیگ مؤ�
 | `base_url` | `""` | ریشهٔ API شامل `/v1` |
 | `model` | `""` | نام مدل |
 | `max_tokens` | 16000 | سقف توکن خروجی هر پاسخ؛ فقط در پروتکل `anthropic` فرستاده می‌شود |
-| `max_steps` | 25 | سقف درخواست به مدل در هر نوبت |
+| `max_steps` | 150 | سقف درخواست به مدل در هر نوبت |
 | `repeat_limit` | 3 | تکرار یکسانِ فراخوانی و نتیجه: N بار = یک تذکر، 2N بار = توقف |
 | `max_output_chars` | 20000 | سقف خروجی ابزار که مدل می‌بیند |
-| `max_file_bytes` | 1000000 | `read_file` فایل بزرگ‌تر را رد می‌کند |
+| `max_stream_chars` | 1000000 | سقف مجموع خروجی stdout و stderr؛ با رسیدن به سقف فرمان قطع می‌شود (`UNMEASURED`) |
+| `max_file_bytes` | 1000000 | سقف بایت UTF-8 برای `read_file`، `write_file` و `edit_file` |
 | `max_command_chars` | 2000 | فرمان بلندتر رد می‌شود |
-| `shell_timeout_ms` | 60000 | مهلت `run_shell` |
+| `shell_timeout_ms` | 300000 | مهلت `run_shell` |
 | `max_attempts` | 3 | تلاش provider برای هر درخواست |
 | `request_timeout_ms` | 300000 | مهلت هر درخواست به مدل |
+| `provider_name` | `""` | نام نمایشی provider؛ مقدار خالی یعنی نام پروتکل |
+| `approval` | `"ask"` | سیاست آغازین: `ask`، `allow` یا `disable` |
+| `model_context_windows` | `{}` | نگاشت شناسهٔ مدل به اندازهٔ پنجرهٔ context در صورت گزارش نشدن توسط provider |
 
-همهٔ عددها صحیح و ≥ ۱ هستند.
+تنظیم‌های عددی صحیح و در بازهٔ ۱ تا ۲۱۴۷۴۸۳۶۴۷ هستند؛ اندازهٔ پنجرهٔ هر مدل حداقل ۲ است.
 
 ## مدل واقعی
 
@@ -85,11 +89,13 @@ node src/cli.ts chat          # تعاملی؛ خروج با /exit (برای ا�
 - دلیل پایان هر دو پروتکل به `stop`، `tool_calls` یا `length` نگاشت می‌شود. هر مقدار دیگر (`refusal`، `content_filter`، `pause_turn`، `incomplete`) نوبت را با `provider_error` می‌بندد و خود مقدار در `detail` می‌آید.
 - بلوک‌های thinking در Anthropic به کاربر نمایش داده نمی‌شوند؛ در `assistant/message.native` ثبت و درون همان نوبت بدون تغییر به مدل برگردانده می‌شوند.
 
+`list_dir` پوشهٔ `.yash` را در ریشهٔ workspace نشان نمی‌دهد؛ ابزارهای فایل دسترسی مستقیم به آن را رد می‌کنند.
+
 ## قواعد توسعه
 
 - Node ≥ 24. فایل‌های `.ts` مستقیم اجرا می‌شوند؛ build وجود ندارد. `enum`، `namespace` و parameter property ممنوع (`erasableSyntaxOnly`). importها با پسوند `.ts`.
 - وابستگی runtime اضافه نکن.
-- تست: `node --test` (۴۶ تست، حدود یک دقیقه). تست‌ها دسته‌ای اجرا می‌شوند: یک بار در پایان هر sprint، نه بعد از هر ویرایش.
+- تست: `node --test` (۶۱ تست، حدود یک دقیقه). تست‌ها دسته‌ای اجرا می‌شوند: یک بار در پایان هر sprint، نه بعد از هر ویرایش.
 - پروتکل تازه = یک فایل تازه که `Wire` را از `src/provider.ts` پیاده می‌کند، به‌علاوهٔ یک خط در `WIRES` در `src/cli.ts`. retry، timeout و SSE مشترک‌اند.
 - هر متن قابل‌دیدن برای کاربر، انگلیسی و در `src/text.ts` است. رابط خط فرمان فارسی ندارد: ترمینال‌های Windows متن راست‌به‌چپ را برعکس یا با جعبهٔ خالی نشان می‌دهند (`spikes/001-tui-bidi/README.md`). دادهٔ فارسی (ورودی کاربر، پاسخ مدل، نام فایل) بدون تغییر ذخیره و عبور داده می‌شود.
 - تاریخ: ذخیره ISO-8601 UTC؛ نمایش `YYYY-MM-DD HH:MM:SSZ`.

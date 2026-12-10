@@ -5,10 +5,10 @@ export const EVENT_TYPES = ['system/message', 'user/message', 'turn/start', 'req
   'assistant/attempt', 'tool/call', 'tool/result', 'turn/end'] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
 export type EventRow = { session_id: string; seq: number; ts: string; type: EventType; payload: any };
-export type SessionRow = { id: string; created_at: string; model: string; cwd: string };
+export type SessionRow = { id: string; created_at: string; model: string; cwd: string; name?: string | null };
 
 // ponytail: pattern redaction is a weak layer (known key shapes only). Upgrade: entropy scan or allow-list logging.
-const SECRET = /\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._~+\/-]{16,})/g;
+const SECRET = /\b(sk-[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16}\b|gh[pousr]_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._~+\/-]{16,})/g;
 export const redact = (s: string) => s.replace(SECRET, '[REDACTED]');
 
 export class Store {
@@ -23,7 +23,9 @@ export class Store {
         id TEXT PRIMARY KEY, created_at TEXT NOT NULL, model TEXT NOT NULL, cwd TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS events(
         session_id TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL, ts TEXT NOT NULL,
-        type TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id, seq));`);
+        type TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id, seq));
+      CREATE TABLE IF NOT EXISTS session_names(
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id), cwd TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(cwd, name));`);
   }
 
   createSession(id: string, model: string, cwd: string): void {
@@ -31,11 +33,18 @@ export class Store {
   }
 
   session(id: string): SessionRow | undefined {
-    return this.db.prepare('SELECT * FROM sessions WHERE id = ?').get(id) as SessionRow | undefined;
+    return this.db.prepare('SELECT s.*, n.name FROM sessions s LEFT JOIN session_names n ON s.id = n.session_id WHERE s.id = ?').get(id) as SessionRow | undefined;
   }
 
   sessions(): SessionRow[] {
-    return this.db.prepare('SELECT * FROM sessions ORDER BY created_at').all() as SessionRow[];
+    return this.db.prepare('SELECT s.*, n.name FROM sessions s LEFT JOIN session_names n ON s.id = n.session_id ORDER BY created_at, s.id').all() as SessionRow[];
+  }
+
+  nameSession(id: string, cwd: string, name: string): boolean {
+    return this.db.prepare(`INSERT OR IGNORE INTO session_names(session_id, cwd, name) VALUES (?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET name = excluded.name
+      WHERE NOT EXISTS (SELECT 1 FROM session_names WHERE cwd = excluded.cwd AND name = excluded.name AND session_id <> excluded.session_id)`)
+      .run(id, cwd, name).changes === 1;
   }
 
   // Append-only. seq is assigned inside one INSERT statement, so it is contiguous from 0 per session.
@@ -43,7 +52,7 @@ export class Store {
     if (!EVENT_TYPES.includes(type)) throw new Error(`unknown event type: ${type}`);
     const row = this.db.prepare(`INSERT INTO events(session_id, seq, ts, type, payload)
       SELECT ?, COALESCE(MAX(seq) + 1, 0), ?, ?, ? FROM events WHERE session_id = ? RETURNING seq`)
-      .get(sessionId, new Date().toISOString(), type, redact(JSON.stringify(payload)), sessionId) as { seq: number };
+      .get(sessionId, new Date().toISOString(), type, redact(JSON.stringify(payload, (_, value) => typeof value === 'string' ? redact(value) : value)), sessionId) as { seq: number };
     return row.seq;
   }
 

@@ -21,6 +21,12 @@ function setup(steps: ScriptStep[], extra: Partial<RunOpts> = {}) {
 const call = (name: string, args: unknown) => ({ name, arguments: args });
 const readA = call('read_file', { path: 'a.txt' });
 
+test('loop: the system message names the real shell', () => {
+  const s = setup([]);
+  const shell = process.platform === 'win32' ? 'cmd.exe (PATH may contain Unix tools such as find; prefer PowerShell or node for scripting)' : '/bin/sh';
+  assert.equal(s.store.events(s.sessionId)[0].payload.content.split('\n').at(-1), 'Shell: ' + shell);
+});
+
 test('loop: tool call then final answer; events are ordered and calls are paired', async () => {
   const s = setup([{ tool_calls: [call('write_file', { path: 'a.txt', content: 'درود' })] }, { content: 'نوشته شد.\nSTATUS: DONE' }]);
   const r = await runTurn(s.opts, 'فایل را بساز');
