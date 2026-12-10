@@ -4,21 +4,35 @@ A simple single-agent command-line harness (TypeScript + SQLite) for testing the
 
 YASH یک هارنس تک‌عامل خط فرمان است: حلقهٔ «مدل، ابزار، نتیجه» با خروجی استریم، لاگ کامل رویدادها در SQLite و متریک دقیق. هدفش اجرای عملی یافته‌های پژوهش مهندسی هارنس و برگرداندن عددهای اندازه‌گیری‌شده به همان پژوهش است.
 
-## وضعیت
+## انتشار 1.0.0
 
-**فاز ۱ پیاده‌سازی شده است** (Windows 10، Node v26.7.0): ۴۶ از ۴۶ تست سبز، `tsc --noEmit` بدون خطا، و دودآزمایی گفتگوی تمام‌صفحه در Windows Terminal انجام شده است.
+برای Windows 10 یا جدیدتر (x64)، `YASH-1.0.0-windows-x64-setup.exe` را از [GitHub Releases](https://github.com/Hessam839/yash/releases) بگیرید. نصب‌کننده امضای دیجیتال ندارد، برای کاربر جاری نصب می‌شود و Node.js v26.7.0 را همراه دارد. مسیر پیش‌فرض `%LOCALAPPDATA%\Programs\YASH` است. حذف از بخش Apps ویندوز انجام می‌شود.
 
-- کد در `src/`، تست‌ها در `tests/`، قرارداد آزمون برای عامل دیگر در [`AGENTS.md`](AGENTS.md).
-- طرح اجرایی در [`.hermes/plans/2026-12-08_184225-yash-harness.md`](.hermes/plans/2026-12-08_184225-yash-harness.md): کد هر فایل، board با 34 کارت، و یافته‌های بازبینی امنیتی (بخش ۱۰).
+برای کد منبع، [Node.js v26.7.0](https://nodejs.org/) را نصب و اجرا کنید:
 
-هر دو پروتکل provider در فاز ۲ با مدل واقعی اجرا شده‌اند (۵ کار روی هر کدام): نتیجه و عددها در [`docs/research/yash-findings.md`](docs/research/yash-findings.md).
+```bash
+npm ci
+npm link
+```
+
+راهنمای کامل در [مرجع YASH](docs/reference.md) است.
+
+## وضعیت و قابلیت‌ها
+
+گفتگو: `/name <name>`، `/save`، `/sessions`، `/load <id-or-name>` و `/new`. نشست‌ها خودکار در SQLite ذخیره می‌شوند.
+
+اندازه‌گیری‌های اجرا روی دو پروتکل در [یافته‌های پژوهشی](docs/research/yash-findings.md) ثبت شده‌اند. Linux و macOS در این انتشار تأیید نشده‌اند.
+
+- کد در `src/` و تست‌ها در `tests/`.
+- نمونهٔ اجرای بدون مدل: [`examples/demo.script.json`](examples/demo.script.json).
+- دو پروتکل provider: OpenAI Chat Completions و Anthropic Messages.
 
 ## طراحی در یک نگاه
 
-- **یک فرایند، بدون وابستگی runtime.** Node ≥ 24 فایل `.ts` را مستقیم اجرا می‌کند و SQLite داخلی دارد؛ build وجود ندارد.
+- **یک فرایند، بدون وابستگی npm در زمان اجرا.** توسعه با اجرای مستقیم `.ts` روی Node ≥ 24؛ بستهٔ Windows جاوااسکریپت کامپایل‌شده و SQLite داخلی Node را دارد.
 - **لاگ تنها منبع حقیقت است.** هر رویداد یک ردیف در جدول append-only است. تاریخچهٔ گفتگو، ادامهٔ نشست و متریک‌ها همه از همان جدول ساخته می‌شوند.
 - **دو پروتکل provider:** OpenAI Chat Completions و Anthropic Messages، هر دو با استریم و tool calling.
-- **چهار ابزار:** `read_file`، `list_dir`، `write_file`، `run_shell`. دو ابزار آخر تأیید می‌خواهند.
+- **پنج ابزار:** `read_file`، `list_dir`، `write_file`، `edit_file`، `run_shell`. سه ابزار آخر تابع سیاست تأیید هستند.
 - **قابل آزمون توسط عامل دیگر:** با `--script` پاسخ‌های مدل از فایل JSON خوانده می‌شود و بقیهٔ هارنس واقعی اجرا می‌شود؛ خروجی `--json` و کد خروج قرارداد ثابت دارند.
 - **زبان رابط:** فقط انگلیسی. ترمینال‌های Windows متن فارسی را برعکس یا با جعبهٔ خالی نشان می‌دهند ([`spikes/001-tui-bidi`](spikes/001-tui-bidi/README.md)). دادهٔ فارسی (درخواست کاربر، پاسخ مدل، نام فایل) بدون تغییر ذخیره و استریم می‌شود. تاریخ‌ها ISO-8601 UTC.
 - **همهٔ تنظیم‌ها در یک فایل کانفیگ** و ثبت‌شده در لاگ هر نوبت.
@@ -30,31 +44,26 @@ YASH یک هارنس تک‌عامل خط فرمان است: حلقهٔ «مدل
 ├── README.md
 ├── IDEA.md                 ایدهٔ اولیه
 ├── package.json            اسکریپت‌های test / typecheck / yash
-├── tsconfig.json           فقط typecheck؛ خروجی ساخته نمی‌شود
+├── tsconfig.json           تنظیمات بررسی TypeScript
 ├── docs/
 │   ├── architecture.md     اجزا، جریان یک نوبت، قاعده‌های طراحی، مرز امنیتی
 │   ├── reference.md        CLI، کانفیگ، ابزارها، رویدادها، متریک‌ها
 │   ├── development.md      روش کار، gateها، قواعد کد، بازخورد به پژوهش
 │   └── dev-metrics.md      متریک فرایند توسعه: توکن، زمان، دوباره‌کاری
-├── src/                    کد هارنس (فاز ۱؛ فعلاً خالی)
-├── tests/                  تست‌ها (فاز ۱؛ فعلاً خالی)
-├── examples/               اسکریپت نمونه برای اجرای بدون مدل (فعلاً خالی)
-├── scripts/                devmetrics.ts: کپی متریک توسعه از Hermes
+├── src/                    کد هارنس
+├── tests/                  تست‌ها
+├── examples/               اسکریپت نمونه برای اجرای بدون مدل
+├── installer/              پروژهٔ Inno Setup برای Windows
+├── scripts/                ساخت، دودآزمایی، اندازه‌گیری و متریک توسعه
 ├── devmetrics/             دادهٔ متریک توسعه (فقط عدد و زمان، بدون متن)
 └── .hermes/plans/          طرح اجرایی و board
 ```
 
 ## استفاده
 
-یک بار نصب (فرمان `yash` روی سیستم ثبت می‌شود؛ build ندارد):
+نصب‌کننده `PATH` را تغییر نمی‌دهد. در PowerShell، `& "$env:LOCALAPPDATA\Programs\YASH\yash.cmd" --help` را اجرا کنید. برای استفاده از فرمان کوتاه `yash`، پوشهٔ نصب را به `PATH` کاربر اضافه و ترمینال تازه باز کنید.
 
-```bash
-cd "G:/AI Project/YetAnothersimpleHarness"
-npm install      # فقط برای typecheck و تست
-npm link         # فرمان yash
-```
-
-یک فایل `yash.config.json` کنار هارنس (همین پوشه) بسازید و کلید را در متغیر محیطی `YASH_API_KEY` بگذارید:
+نصب‌کننده کانفیگ یا کلید API همراه ندارد. فایل `yash.config.json` را در ریشهٔ برنامه (یا یک مسیر دلخواه با گزینهٔ صریح `--config`) قرار دهید؛ کلید را در متغیر محیطی `YASH_API_KEY` بگذارید:
 
 ```json
 { "provider_name": "Example Gateway", "api": "openai", "base_url": "https://host/v1", "model": "..." }

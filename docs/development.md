@@ -2,14 +2,53 @@
 
 ## پیش‌نیاز
 
-- Node ≥ 24. فایل‌های `.ts` مستقیم اجرا می‌شوند و build وجود ندارد.
+- Node ≥ 24. برای توسعه، فایل‌های `.ts` مستقیم اجرا می‌شوند. بستهٔ Windows جاوااسکریپت کامپایل‌شده دارد.
 - وابستگی runtime وجود ندارد. `npm install` فقط `typescript` و `@types/node` را برای typecheck می‌آورد.
 
 ```bash
-npm install          # یک بار، برای typecheck
+npm ci               # نصب وابستگی‌های قفل‌شدهٔ توسعه
 npm test             # node --test
 npm run typecheck    # tsc --noEmit
 ```
+
+## ساخت نصب‌کنندهٔ Windows
+
+روی Windows x64، Inno Setup 6 و ZIP رسمی Windows x64 برای Node.js v26.7.0 را تهیه کنید. SHA-256 فایل ZIP را با `SHASUMS256.txt` همان انتشار مقایسه کنید. سپس بسته را استخراج کنید و مسیر `ISCC.exe` و پوشهٔ دارای `node.exe` و `LICENSE` را بدهید:
+
+```powershell
+npm run build:windows -- 'C:\path\to\ISCC.exe' 'C:\path\to\node-runtime'
+```
+
+خروجی `dist/YASH-1.0.0-windows-x64-setup.exe` است؛ کانفیگ شخصی، کلید API و دادهٔ نشست‌ها جزو بسته نیستند. نسخهٔ نصب‌کننده از `package.json` گرفته می‌شود.
+
+## Smoke tests
+
+Run `npm run smoke` from the repo root. It uses a fresh temporary workspace and
+scripted replies (no API key or network). It checks approval denial without a
+TTY, then all five tools, SQLite history, and metrics. Run `npm test` and
+`npm run typecheck` for the full check.
+
+On Windows, run `py scripts/smoke-conpty.py` to automate interactive line mode
+and full-screen chat using ConPTY. Install the optional test-only dependency with
+`py -m pip install pywinpty` if missing. The smoke drives approval prompts, resizes
+chat, checks terminal restoration, and verifies both sessions finish successfully.
+
+ConPTY does not verify how Windows Terminal renders the screen. For an optional
+visual check, open a PowerShell tab in Windows Terminal, change to the repo root,
+then run:
+
+```powershell
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $work | Out-Null
+$config = Join-Path $work 'config.json'
+Set-Content -Path $config -Value '{}' -Encoding ASCII
+node src/cli.ts chat --script examples/demo.script.json --config $config --cwd $work
+```
+
+1. Type `create a hello file` and press Enter. Press `y` for both tool prompts.
+2. Verify the transcript shows two successful tool results and a `done` turn. Resize the tab and verify the layout redraws.
+3. Type `/exit` and verify the normal terminal returns. Run `Get-Content (Join-Path $work 'hello.txt')`; expect `hello world!`.
+4. Repeat with `run "create a hello file"` in place of `chat` and a fresh `$work` to check line mode. Approve both prompts and verify `$LASTEXITCODE` is `0`.
 
 ## روش کار
 
@@ -20,7 +59,7 @@ npm run typecheck    # tsc --noEmit
 - تست‌ها دسته‌ای اجرا می‌شوند: در هر اسپرینت اول کارت‌های تست نوشته و یک بار قرمز دیده می‌شوند، بعد کارت‌های پیاده‌سازی، و فقط کارت gate تست‌ها را اجرا می‌کند.
 - گزارش اجراکنندهٔ کارت ادعاست، نه شاهد. gate را مدیر خودش اجرا می‌کند.
 
-### gateها
+### gateهای تاریخی فاز ۱
 
 | Gate | فرمان | نتیجهٔ مورد انتظار |
 |---|---|---|

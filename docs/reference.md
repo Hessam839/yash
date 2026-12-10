@@ -12,16 +12,20 @@ yash sessions | log [نشست] | metrics [نشست] | config
      [--config فایل] [--db مسیر] [--cwd پوشه] [--max-steps عدد] [--help]
 ```
 
-`yash` با `npm link` نصب می‌شود. بدون نصب، `node src/cli.ts` همان فرمان است. اگر متن یک کار دقیقاً نام یک فرمان باشد (مثل `sessions`)، `yash run "sessions"` لازم است. `log` و `metrics` بدون شناسه آخرین نشست همین پوشه را نشان می‌دهند.
+`yash` از نصب‌کنندهٔ [Windows x64](https://github.com/Hessam839/yash/releases) یا با `npm link` از سورس در دسترس است. بدون نصب، `node src/cli.ts` همان فرمان است. اگر متن یک کار دقیقاً نام یک فرمان باشد (مثل `sessions`)، `yash run "sessions"` لازم است. `log` و `metrics` بدون شناسه آخرین نشست همین پوشه را نشان می‌دهند.
 
 | فرمان | کار |
 |---|---|
 | `run "متن"` | یک نوبت اجرا می‌کند و خارج می‌شود |
-| `chat` | گفتگوی تعاملی؛ خروج با `/exit`. در ترمینال واقعی تمام‌صفحه است: پنل چپ متریک زنده، تأیید درون گفتگو، Ctrl+C لغو نوبت یا خروج در حالت بیکار، Ctrl+D خروج. اسکرول گفتگو: چرخ ماوس و فلش‌ها (۳ خط)، PgUp/PgDn (یک صفحه)، Home/End (اول و آخر). وقتی بالا رفته‌اید خروجی تازه نما را جابه‌جا نمی‌کند؛ End یا رسیدن به پایین دوباره دنبال خروجی می‌رود. با pipe، بدون TTY یا با `--json` خطی است |
+| `chat` | گفتگوی تعاملی؛ خروج با `/exit`. در ترمینال واقعی تمام‌صفحه است: پنل راست متریک زنده، تأیید درون گفتگو، Ctrl+C لغو نوبت یا خروج در حالت بیکار، Ctrl+D خروج. اسکرول گفتگو: چرخ ماوس و فلش‌های بالا/پایین (۳ خط)، PgUp/PgDn (یک صفحه)، Home/End (اول و آخر). وقتی بالا رفته‌اید خروجی تازه نما را جابه‌جا نمی‌کند؛ End یا رسیدن به پایین دوباره دنبال خروجی می‌رود. با pipe، بدون TTY یا با `--json` خطی است |
 | `sessions` | فهرست نشست‌ها |
 | `log <نشست>` | رویدادهای یک نشست |
 | `metrics <نشست>` | متریک‌های یک نشست |
 | `config` | کانفیگ مؤثر را چاپ می‌کند؛ دیتابیس نمی‌سازد |
+
+فرمان‌های محلی گفتگو (در حالت خطی و تمام‌صفحه): `/name <name>` نام نشست را تعیین یا عوض می‌کند؛ `/save` ذخیرهٔ خودکار در SQLite را تأیید می‌کند؛ `/sessions` نشست‌های همین پوشه را فهرست می‌کند؛ `/load <id-or-name>` نشست را با تاریخچه باز می‌کند؛ `/new` نشست تازه می‌سازد. این فرمان‌ها به مدل فرستاده نمی‌شوند.
+
+ویرایش پیش‌نویس در تمام‌صفحه: فلش چپ/راست، Home/End، Backspace و Delete. Enter متن ویرایش‌شده را می‌فرستد؛ وقتی پیش‌نویس خالی است Home/End گفتگو را جابه‌جا می‌کند.
 
 | گزینه | معنا |
 |---|---|
@@ -42,9 +46,9 @@ yash sessions | log [نشست] | metrics [نشست] | config
 
 ### تأیید ابزار
 
-- `"approval": "ask"` (پیش‌فرض): برای `write_file` و `run_shell` بپرس؛ بدون ورودی ترمینال رد کن.
-- `"approval": "disable"`: هر دو ابزار را بدون پرسش رد کن.
-- `"approval": "allow"`: هر دو ابزار را بدون پرسش تأیید کن. فقط در محیطی که به مدل و ورودی آن اعتماد دارید از این حالت استفاده کنید.
+- `"approval": "ask"` (پیش‌فرض): برای `write_file`، `edit_file` و `run_shell` بپرس؛ بدون ورودی ترمینال رد کن.
+- `"approval": "disable"`: هر سه ابزار را بدون پرسش رد کن.
+- `"approval": "allow"`: هر سه ابزار را بدون پرسش تأیید کن. فقط در محیطی که به مدل و ورودی آن اعتماد دارید از این حالت استفاده کنید.
 
 در chat، `/approve` حالت کنونی را نشان می‌دهد. `/approve ask`، `/approve allow` و `/approve disable` با ورودی ترمینال، حالت را تا خروج تغییر می‌دهند. فایل کانفیگ تغییر نمی‌کند.
 
@@ -97,14 +101,18 @@ yash sessions | log [نشست] | metrics [نشست] | config
 | `base_url` | `""` | ریشهٔ API شامل `/v1` |
 | `model` | `""` | نام مدل |
 | `max_tokens` | 16000 | سقف توکن خروجی هر پاسخ؛ فقط در پروتکل `anthropic` فرستاده می‌شود |
-| `max_steps` | 25 | سقف درخواست به مدل در هر نوبت |
+| `max_steps` | 150 | سقف درخواست به مدل در هر نوبت |
 | `repeat_limit` | 3 | تکرار یکسان فراخوانی و نتیجه: N بار یک تذکر، 2N بار توقف |
 | `max_output_chars` | 20000 | سقف خروجی ابزار که مدل می‌بیند |
-| `max_file_bytes` | 1000000 | `read_file` فایل بزرگ‌تر را رد می‌کند |
+| `max_stream_chars` | 1000000 | سقف مجموع خروجی stdout و stderr؛ با رسیدن به سقف فرمان قطع می‌شود (`UNMEASURED`) |
+| `max_file_bytes` | 1000000 | سقف بایت UTF-8 برای `read_file`، `write_file` و `edit_file` |
 | `max_command_chars` | 2000 | فرمان بلندتر رد می‌شود |
-| `shell_timeout_ms` | 60000 | مهلت `run_shell` |
+| `shell_timeout_ms` | 300000 | مهلت `run_shell` |
 | `max_attempts` | 3 | تلاش provider برای هر درخواست |
 | `request_timeout_ms` | 300000 | مهلت هر درخواست به مدل |
+| `provider_name` | `""` | نام نمایشی provider؛ مقدار خالی یعنی نام پروتکل |
+| `approval` | `"ask"` | سیاست آغازین: `ask`، `allow` یا `disable` |
+| `model_context_windows` | `{}` | نگاشت شناسهٔ مدل به اندازهٔ پنجرهٔ context در صورت گزارش نشدن توسط provider |
 
 همهٔ پیش‌فرض‌های عددی به‌جز `max_file_bytes` و `max_command_chars` حدس‌اند (`UNMEASURED`) تا فاز ۲ آن‌ها را اندازه بگیرد.
 
@@ -115,16 +123,18 @@ yash sessions | log [نشست] | metrics [نشست] | config
 | `read_file` | `path` | نه | متن UTF-8؛ فایل بزرگ‌تر از `max_file_bytes` رد می‌شود |
 | `list_dir` | `path` | نه | نام‌ها به ترتیب؛ پوشه‌ها با `/` پایانی |
 | `write_file` | `path`، `content` | بله | ساخت یا بازنویسی کامل؛ `.git`، `.yash` و `yash.config.json` رد می‌شوند |
+| `edit_file` | `path`، `old_text`، `new_text` | بله | جایگزینی یک تطابق دقیق در فایل UTF-8 موجود؛ `old_text` باید غیرخالی و یکتا باشد؛ `new_text` خالی یعنی حذف |
 | `run_shell` | `command` | بله | `cmd.exe` در Windows و `/bin/sh` در بقیه؛ کد خروج و خروجی ترکیبی |
 
-مسیرها نسبت به پوشهٔ کاری‌اند و خروج از آن رد می‌شود. خروجی بلندتر از `max_output_chars` بریده می‌شود و نشانگر `[+N chars not shown]` می‌گیرد.
+مسیرها نسبت به پوشهٔ کاری‌اند و خروج از آن رد می‌شود. خروجی بلندتر از `max_output_chars` بریده می‌شود و نشانگر `[+N chars not shown]` می‌گیرد. مسیر `.yash` در ریشهٔ workspace از `list_dir` پنهان و برای ابزارهای فایل مسدود است. نوشتن بزرگ‌تر از `max_file_bytes` پیش از تغییر فایل رد می‌شود. نام‌های دستگاه Windows (مانند `NUL` و `CON`) در هر سه ابزار فایل رد می‌شوند.
 
 ## دیتابیس
 
-SQLite در حالت WAL، دو جدول:
+SQLite در حالت WAL، سه جدول:
 
 ```sql
 sessions(id TEXT PRIMARY KEY, created_at TEXT, model TEXT, cwd TEXT)
+session_names(session_id TEXT PRIMARY KEY, cwd TEXT, name TEXT, UNIQUE(cwd, name))
 events(session_id TEXT, seq INTEGER, ts TEXT, type TEXT, payload TEXT,
        PRIMARY KEY(session_id, seq))
 ```
@@ -153,7 +163,7 @@ events(session_id TEXT, seq INTEGER, ts TEXT, type TEXT, payload TEXT,
 |---|---|
 | `approval` | `allowed`، `rejected` یا `unavailable` |
 | `total_chars`، `kept_chars` | طول خروجی و مقداری که مدل دید |
-| `exit_code`، `timed_out`، `stream_chars` | فقط `run_shell`؛ `stream_chars` کل نویسه‌های تولیدشده است، حتی آن‌هایی که نگه داشته نشدند |
+| `exit_code`، `timed_out`، `stream_capped`، `stream_chars` | فقط `run_shell`؛ `stream_chars` نویسه‌های دریافت‌شده تا توقف است، حتی آن‌هایی که نگه داشته نشدند |
 | `unknown` | پس از crash: `true` یعنی ابزار شروع شده بود و اثرش نامعلوم است |
 | `interrupted`، `cancelled` | نتیجه را ترمیم یا لغو ساخته است، نه اجرا |
 

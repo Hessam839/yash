@@ -1,12 +1,13 @@
 {
   "name": "yash",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=24" },
   "bin": { "yash": "src/cli.ts" },
   "scripts": {
     "yash": "node src/cli.ts",
+    "build:windows": "node scripts/build-windows.ts",
     "test": "node --test",
     "smoke": "node scripts/smoke.ts",
     "typecheck": "tsc --noEmit"
