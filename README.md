@@ -67,7 +67,7 @@ npm link
 
 نصب‌کننده `PATH` را تغییر نمی‌دهد. در PowerShell، `& "$env:LOCALAPPDATA\Programs\YASH\yash.cmd" --help` را اجرا کنید. برای استفاده از فرمان کوتاه `yash`، پوشهٔ نصب را به `PATH` کاربر اضافه و ترمینال تازه باز کنید.
 
-نصب‌کننده کانفیگ یا کلید API همراه ندارد. فایل `yash.config.json` را در ریشهٔ برنامه (یا یک مسیر دلخواه با گزینهٔ صریح `--config`) قرار دهید؛ کلید را در متغیر محیطی `YASH_API_KEY` بگذارید:
+نصب‌کنندهٔ جدید `yash.config.json` را کنار `yash.cmd` می‌سازد. `base_url` و `model` را از اطلاعات ارائه‌دهنده پر کنید. برای Anthropic Messages، `api` را `anthropic` بگذارید؛ پیش‌فرض `openai` است. در اجرای سورس یا با `--config` می‌توانید فایل دیگری بدهید. کلید فقط در متغیر محیطی `YASH_API_KEY` قرار می‌گیرد. نمونهٔ فایل تکمیل‌شده:
 
 ```json
 { "provider_name": "Example Gateway", "api": "openai", "base_url": "https://host/v1", "model": "..." }

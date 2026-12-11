@@ -24,6 +24,34 @@ SolidCompression=yes
 WizardStyle=modern
 Uninstallable=yes
 
-
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ConfigPath: string;
+  ConfigContent: string;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    ConfigPath := ExpandConstant('{app}\yash.config.json');
+    if not FileExists(ConfigPath) then
+    begin
+      ConfigContent := '{' + #13#10 +
+        '  "api": "openai",' + #13#10 +
+        '  "provider_name": "",' + #13#10 +
+        '  "base_url": "",' + #13#10 +
+        '  "model": "",' + #13#10 +
+        '  "approval": "ask"' + #13#10 +
+        '}' + #13#10;
+      if not SaveStringToFile(ConfigPath, ConfigContent, False) then
+        RaiseException('Failed to create starter configuration: ' + ConfigPath);
+      if not WizardSilent then
+        MsgBox('Starter configuration created. Edit yash.config.json next to yash.cmd. ' +
+          'Fill in base_url and model using your provider documentation. ' +
+          'Set the API key as YASH_API_KEY, not in this file.',
+          mbInformation, MB_OK);
+    end;
+  end;
+end;
