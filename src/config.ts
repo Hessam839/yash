@@ -5,6 +5,9 @@ const APPROVAL_MODES = ['ask', 'allow', 'disable'] as const;
 export type ApprovalMode = typeof APPROVAL_MODES[number];
 export const isApprovalMode = (value: unknown): value is ApprovalMode => APPROVAL_MODES.some((mode) => mode === value);
 
+export const CONTEXT_FRAME_BYTES = 16;
+export const SHELL_PIPE_DRAIN_GRACE_MS = 2000;
+
 // Every tunable of the harness, with its default. UNMEASURED = a guess until phase 2 measures it.
 // The API key is deliberately absent: it lives only in the YASH_API_KEY environment variable.
 export const DEFAULTS = {

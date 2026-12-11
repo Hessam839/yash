@@ -1,3 +1,4 @@
+import { CONTEXT_FRAME_BYTES } from './config.ts';
 import type { Config } from './config.ts';
 import type { Completion, ContextUsage, Message, ModelInfo, Provider, ToolSchema, Usage } from './types.ts';
 
@@ -24,6 +25,7 @@ export type Wire = {
   path: string; // appended to the base URL
   headers(apiKey: string): Record<string, string>;
   body(config: Config, messages: Message[], tools: ToolSchema[]): unknown;
+  prepareSuffixSizer?(messages: Message[], envelopeBytes: number): (start: number) => number;
   // onText: every visible text piece. tick: first output of any other kind (tool arguments, thinking).
   read(events: AsyncIterable<any>, onText: (text: string) => void, tick: () => void): Promise<Reply>;
 };
@@ -127,23 +129,43 @@ export class HttpProvider implements Provider {
     const system = messages.filter((m) => m.role === 'system');
     const starts = messages.flatMap((m, i) => m.role === 'user' && i <= currentTurnStart ? [i] : []);
     const suffix = (i: number) => [...system, ...messages.slice(starts[i])];
+    // Adapter sizing is intentionally lazy: retain the common full-fit path and only
+    // prepare provider-specific candidate sizing after that request has failed.
+    const suffixSize = starts.length ? this.wire.prepareSuffixSizer?.(
+      messages,
+      Buffer.byteLength(JSON.stringify(this.body([], tools))),
+    ) : undefined;
+    const candidateSize = (i: number) => {
+      if (!suffixSize) return estimate(suffix(i));
+      const start = starts[i]!;
+      return suffixSize(start) + CONTEXT_FRAME_BYTES * (system.length + messages.length - start + tools.length + 1);
+    };
     let lo = 0, hi = starts.length - 1;
-    let fitted = suffix(hi);
-    let size = estimate(fitted);
+    let size = candidateSize(hi);
     if (size > budget) {
       onUsage?.({ estimated: size, budget });
       throw new Error('Current turn and tool schemas exceed model context budget');
     }
-    // Keep the largest recent suffix that fits. Starting at a user message keeps tool calls with their results.
+    // Probe outward from the known fitting newest turn before binary search. A lazy
+    // sizer need not visit unrelated old messages when very little history fits.
+    if (suffixSize) {
+      for (let distance = 1; hi > 0; distance *= 2) {
+        const probe = Math.max(0, starts.length - 1 - distance);
+        const estimated = candidateSize(probe);
+        if (estimated > budget) { lo = probe + 1; break; }
+        hi = probe;
+        size = estimated;
+      }
+    }
+    // Keep the largest recent suffix that fits, starting at a user message.
     while (lo < hi) {
       const mid = Math.floor((lo + hi) / 2);
-      const candidate = suffix(mid);
-      const estimated = estimate(candidate);
-      if (estimated <= budget) { hi = mid; fitted = candidate; size = estimated; }
+      const estimated = candidateSize(mid);
+      if (estimated <= budget) { hi = mid; size = estimated; }
       else lo = mid + 1;
     }
     onUsage?.({ estimated: size, budget });
-    return fitted;
+    return suffix(hi);
   }
 
   async complete(messages: Message[], tools: ToolSchema[], onDelta: (t: string) => void, signal?: AbortSignal): Promise<Completion> {

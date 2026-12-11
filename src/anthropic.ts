@@ -18,21 +18,27 @@ function input(json: string): Record<string, unknown> {
 
 // Messages API shape: roles alternate, so neighbours with the same role are merged into one message.
 // That puts every tool_result of a step in one user message, with any following text after them.
+function blocksFor(m: Message): unknown[] {
+  if (m.role === 'user') return [{ type: 'text', text: m.content }];
+  if (m.role === 'tool') return [{ type: 'tool_result', tool_use_id: m.tool_call_id, content: m.content, is_error: m.is_error }];
+  if (m.role === 'assistant') return m.native ?? [
+    ...(m.content.trim() ? [{ type: 'text', text: m.content }] : []), // empty text blocks are rejected
+    ...(m.tool_calls ?? []).map((c) => ({ type: 'tool_use', id: c.id, name: c.name, input: input(c.arguments) })),
+  ];
+  return [];
+}
+
 function toWire(messages: Message[]) {
   const out: { role: 'user' | 'assistant'; content: any[] }[] = [];
-  const push = (role: 'user' | 'assistant', blocks: any[]) => {
+  const push = (role: 'user' | 'assistant', blocks: unknown[]) => {
     if (!blocks.length) return;
     const last = out.at(-1);
     if (last?.role === role) last.content.push(...blocks);
     else out.push({ role, content: [...blocks] });
   };
   for (const m of messages) {
-    if (m.role === 'user') push('user', [{ type: 'text', text: m.content }]);
-    else if (m.role === 'tool') push('user', [{ type: 'tool_result', tool_use_id: m.tool_call_id, content: m.content, is_error: m.is_error }]);
-    else if (m.role === 'assistant') push('assistant', m.native ?? [
-      ...(m.content.trim() ? [{ type: 'text', text: m.content }] : []), // empty text blocks are rejected
-      ...(m.tool_calls ?? []).map((c) => ({ type: 'tool_use', id: c.id, name: c.name, input: input(c.arguments) })),
-    ]);
+    if (m.role === 'user' || m.role === 'tool') push('user', blocksFor(m));
+    else if (m.role === 'assistant') push('assistant', blocksFor(m));
   }
   return out;
 }
@@ -49,6 +55,47 @@ export const anthropic: Wire = {
     messages: toWire(messages),
     tools: tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })),
   }),
+  prepareSuffixSizer(messages, envelopeBytes) {
+    const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+    const systemBytes = Buffer.byteLength(JSON.stringify(system)) - 2; // envelope serializes system as an empty string
+    const wrappers = {
+      user: Buffer.byteLength(JSON.stringify({ role: 'user', content: [] })),
+      assistant: Buffer.byteLength(JSON.stringify({ role: 'assistant', content: [] })),
+    };
+    const suffixSystemBytes = new Array<number>(messages.length + 1);
+    suffixSystemBytes[messages.length] = 0;
+    const sizes = new Array<number>(messages.length + 1);
+    sizes[messages.length] = 0;
+    let scannedTo = messages.length;
+    let nextRole: 'user' | 'assistant' | undefined;
+    let messageBytes = 0;
+    let systemBytesInSuffix = 0;
+    const systemSeparatorBytes = Buffer.byteLength(JSON.stringify('\n\n')) - 2;
+    return (start: number) => {
+      while (scannedTo > start) {
+        const i = --scannedTo;
+        const m = messages[i]!;
+        if (m.role === 'system') {
+          systemBytesInSuffix += Buffer.byteLength(JSON.stringify(m.content)) - 2 + systemSeparatorBytes;
+        }
+        suffixSystemBytes[i] = systemBytesInSuffix;
+        const role = m.role === 'tool' ? 'user' : m.role;
+        if (role !== 'user' && role !== 'assistant') { sizes[i] = messageBytes; continue; }
+        const encoded = Array.from(blocksFor(m), (b) => JSON.stringify(b) ?? 'null');
+        if (!encoded.length) { sizes[i] = messageBytes; continue; }
+        const contentBytes = encoded.reduce((n, s) => n + Buffer.byteLength(s), 0) + encoded.length - 1;
+        if (role === nextRole) {
+          messageBytes += contentBytes + 1;
+        } else {
+          messageBytes += wrappers[role] + contentBytes;
+          if (nextRole !== undefined) messageBytes += 1;
+          nextRole = role;
+        }
+        sizes[i] = messageBytes;
+      }
+      return envelopeBytes + systemBytes + suffixSystemBytes[start]! + sizes[start]!;
+    };
+  },
   async read(events, onText, tick) {
     const blocks: any[] = [];
     const json: string[] = []; // partial tool input per block index
