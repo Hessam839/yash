@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.1
+
+- Add `update_memory`: the model proposes one note; each append needs explicit confirmation, even with `--yes`. Project and global scopes.
+- Add `/attach` and `/detach` for one JPEG, PNG, or UTF-8 text file per prompt. Images are stored under `.yash/attachments/` by hash; later turns do not resend them.
+- Save the chosen theme in workspace SQLite preferences.
+- Run queued full-screen chat prompts automatically in FIFO order. Ctrl+C cancels the current turn and pauses pickup.
+- Add Forest, Lavender, Sunset, Glacier, Amber, and Slate themes. Preview palettes live in `/themes` without restarting.
+
 ## 1.2.0
 
 - Add `ask_user` for questions with 2–9 numbered choices in full-screen and line modes. Without a terminal, it returns an error instead of choosing.

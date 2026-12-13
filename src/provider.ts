@@ -121,8 +121,16 @@ export class HttpProvider implements Provider {
     const budget = this.inputBudget;
     if (budget === undefined) return messages;
     // ponytail: conservative wire bytes, not a tokenizer. Use provider token counts when available.
-    const estimate = (candidate: Message[], schemas: ToolSchema[]) =>
-      Buffer.byteLength(JSON.stringify(this.body(candidate, schemas))) + CONTEXT_FRAME_BYTES * (candidate.length + schemas.length + 1);
+    const estimate = (candidate: Message[], schemas: ToolSchema[]) => {
+      let imageCost = 0;
+      const sized = candidate.map((m): Message => {
+        if (m.role !== 'user' || m.attachment?.kind !== 'image') return m;
+        // ponytail: fixed image allowance; use model-specific image token counts when available.
+        imageCost += 1600;
+        return { ...m, attachment: { ...m.attachment, data: '' } };
+      });
+      return Buffer.byteLength(JSON.stringify(this.body(sized, schemas))) + CONTEXT_FRAME_BYTES * (candidate.length + schemas.length + 1) + imageCost;
+    };
     const full = estimate(messages, tools);
     const unchanged = (compaction?: ContextUsage['compaction']) => {
       onUsage?.({ estimated: full, budget, ...(compaction && { compaction }) });
@@ -217,7 +225,8 @@ export class HttpProvider implements Provider {
     if (room < 1) return full <= budget ? unchanged('failed') : fallback();
     const target = Math.min(room, preferred);
     // ponytail: reuse summaries within this turn only. Add a SQLite checkpoint if repeated summaries cost too much.
-    const transcript = Array.from(older.slice(start, cut).map((m) => JSON.stringify(m.role === 'assistant' ? { ...m, native: undefined } : m)).join('\n'));
+    const transcript = Array.from(older.slice(start, cut).map((m) => JSON.stringify(m.role === 'assistant' ? { ...m, native: undefined }
+      : m.role === 'user' && m.attachment?.kind === 'image' ? { ...m, attachment: { kind: 'image', name: m.attachment.name } } : m)).join('\n'));
     let summary = hasSummary ? older[0].content.slice(label.length) : '';
     onUsage?.({ estimated: full, budget, compaction: 'running' });
     try {

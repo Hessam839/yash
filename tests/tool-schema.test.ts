@@ -5,6 +5,7 @@ import { TOOL_SCHEMAS, execute, type ToolCtx } from '../src/tools.ts';
 
 const expected: Record<string, string[]> = {
   ask_user: ['question', 'options'],
+  update_memory: ['scope', 'note'],
   read_file: ['path'],
   list_dir: ['path'],
   write_file: ['path', 'content'],

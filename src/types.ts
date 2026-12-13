@@ -2,8 +2,12 @@
 import type { ReasoningEffort } from './config.ts';
 
 export type ToolCall = { id: string; name: string; arguments: string };
+export type Attachment = { name: string } & (
+  { kind: 'text'; text: string } | { kind: 'image'; mime: 'image/jpeg' | 'image/png'; data: string }
+);
 export type Message =
-  | { role: 'system' | 'user'; content: string }
+  | { role: 'system'; content: string }
+  | { role: 'user'; content: string; attachment?: Attachment }
   // native: the provider's own content blocks for this reply (Anthropic thinking + signature). Opaque; sent back unmodified.
   | { role: 'assistant'; content: string; tool_calls?: ToolCall[]; native?: unknown[] }
   | { role: 'tool'; tool_call_id: string; content: string; is_error: boolean };

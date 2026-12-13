@@ -11,7 +11,8 @@ import { sessionMetrics } from './metrics.ts';
 import { bodyRows, chatRows, composer, floatingBox, frame, MIN_COLS, MIN_ROWS, THEMES, WIDE_COLS, type Theme, type Line, type View } from './screen.ts';
 import { APPROVAL_OPTIONS, METRIC_LABELS, T, choicePrompt, questionLines } from './text.ts';
 import { approvalKey, type Approval, type AskUser } from './tools.ts';
-import type { ContextUsage, ModelInfo } from './types.ts';
+import type { Attachment, ContextUsage, ModelInfo } from './types.ts';
+import { attachmentCommand, attachmentLabel } from './attachments.ts';
 
 export type TermIn = {
   setRawMode(raw: boolean): unknown; setEncoding(enc: 'utf8'): unknown; resume(): unknown; pause(): unknown;
@@ -25,7 +26,7 @@ export type TuiOpts = Omit<RunOpts, 'approve' | 'signal' | 'onDelta' | 'onEvent'
 
 const ACTIVITY_KEYS = ['turns', 'steps', 'tool_calls', 'tool_errors', 'approvals_denied'];
 const TOKEN_KEYS = ['prompt_tokens', 'completion_tokens', 'usage_missing'];
-const COMMANDS = ['/model', '/exit', '/approve', ...CHAT_COMMANDS.filter((c) => !['/model', '/exit', '/approve'].includes(c.name)).map((c) => c.name)] as string[];
+const COMMANDS = CHAT_COMMANDS.map((c) => c.name);
 const commandLabel = (cmd: string) => cmd === '/model' ? 'Choose model' : CHAT_COMMANDS.find((c) => c.name === cmd)?.summary ?? '';
 const FRAME_MS = 16; // at most ~60 redraws a second while a reply streams (Part79)
 const short = (s: string) => { const v = s.replace(/\s+/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
@@ -48,8 +49,10 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   let text = '';
   let caret = 0; // UTF-16 offset at a code-point boundary
   const prompts: string[] = [];
-  const queues = new Map<string, string[]>();
-  let queue: string[] = [];
+  type Queued = { prompt: string; attachment?: Attachment };
+  const queues = new Map<string, Queued[]>();
+  let queue: Queued[] = [];
+  let attached: Attachment | undefined;
   let historyIndex: number | undefined;
   let draft = { text, caret };
   const recall = (step: number) => {
@@ -71,7 +74,8 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   let busy = false;
   let step = 0;
   let commandIndex = 0;
-  const commandsOpen = () => !busy && text === '/';
+  const commandsOpen = () => !busy && /^\/[\w-]*$/.test(text);
+  const matchingCommands = () => COMMANDS.filter((cmd) => cmd.startsWith(text.toLowerCase()));
   let config = o.config;
   let contextUsage: ContextUsage | undefined;
   // ponytail: cache for this TUI run; add explicit refresh if live catalog changes matter.
@@ -88,7 +92,8 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   const catalogAbort = new AbortController();
   let startupModel: ModelInfo | undefined;
   const themes = Object.keys(THEMES) as Theme[];
-  let theme: Theme = 'Classic';
+  const savedTheme = o.store.theme();
+  let theme: Theme = themes.find((name) => name === savedTheme) ?? 'Classic';
   let picker: { index: number; themes?: boolean; providers?: boolean; models?: ModelInfo[]; modelIndex?: number; error?: string } | undefined;
   let controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -120,7 +125,11 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     if (!picker) return [];
     const { index, models } = picker;
     if (picker.modelIndex !== undefined) return [T.effortTitle, ...REASONING_EFFORTS.map((effort, i) => `${index === i ? '>' : ' '} ${effort || T.effortDefault}`)];
-    if (picker.themes) return ['Themes | Enter select | Esc cancel', ...themes.map((name, i) => `${index === i ? '>' : ' '} ${theme === name ? '*' : ' '} ${name}`)];
+    if (picker.themes) {
+      const count = Math.max(1, Math.min(themes.length, rows - 6));
+      const start = Math.max(0, Math.min(index - Math.floor(count / 2), themes.length - count));
+      return ['Themes | Enter apply | Esc back', ...themes.slice(start, start + count).map((name, i) => `${index === start + i ? '>' : ' '} ${theme === name ? '*' : ' '} ${name}`), `${index + 1} of ${themes.length}`];
+    }
     if (picker.providers) return ['Providers | Enter select | Esc cancel', ...choices.map((c, i) => (index === i ? '> ' : '  ') + (c.config.provider_name.trim() || c.provider.api))];
     if (!models) return [T.modelLoading, 'Esc cancel'];
     const count = Math.min(7, rows - 6, models.length);
@@ -130,9 +139,11 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       picker.error ?? T.modelPosition(index + 1, models.length)];
   };
   const commandRows = (rows: number): string[] => {
-    const count = Math.max(1, Math.min(COMMANDS.length, rows - 6));
-    const start = Math.max(0, Math.min(commandIndex - Math.floor(count / 2), COMMANDS.length - count));
-    return [T.commandTitle, ...COMMANDS.slice(start, start + count).map((cmd, i) =>
+    const matches = matchingCommands();
+    if (!matches.length) return [T.commandTitle, T.commandNoMatches];
+    const count = Math.min(matches.length, rows - 6);
+    const start = Math.max(0, Math.min(commandIndex - Math.floor(count / 2), matches.length - count));
+    return [T.commandTitle, ...matches.slice(start, start + count).map((cmd, i) =>
       (start + i === commandIndex ? '> ' : '  ') + cmd + '  ' + commandLabel(cmd))];
   };
   const paint = () => {
@@ -147,19 +158,20 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     const head = [provider, o.provider.model, `Effort: ${effort}`, ...(busy && step ? [T.tuiStep(step, config.max_steps)] : []), o.cwd].join(divider);
     const view: View = { head,
       side: side(context), summary: `${context.text}  ·  ${config.approval}`, chat, top,
-      hint: pending ? pending.approval ? APPROVAL_OPTIONS[1] : '' : (queue.length ? T.tuiQueued(queue.length, !busy) : '') + (below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint),
+      hint: pending ? pending.approval ? APPROVAL_OPTIONS[1] : '' : (attached ? attachmentLabel(attached) + ' | ' : '') + (queue.length ? T.tuiQueued(queue.length, !busy) : '') + (below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint),
       status: pending?.approval ? APPROVAL_OPTIONS[0] : contextUsage?.compaction === 'running' ? T.contextCompacting
         : contextUsage?.compaction === 'failed' ? T.contextCompactionFailed
         : contextUsage?.compaction === 'trimmed' ? T.contextTrimmed : busy ? T.tuiBusy : undefined,
       input: pending ? choicePrompt(pending.count) : T.tuiPrompt + text,
       inputCursor: pending ? undefined : T.tuiPrompt.length + caret, inputTone: pending ? 'ask' : 'plain' };
-    const lines = frame(view, cols, rows, theme);
+    const palette = picker?.themes ? themes[picker.index] : theme;
+    const lines = frame(view, cols, rows, palette);
     const box = picker ? pickerRows(rows) : commandsOpen() ? commandRows(rows) : undefined;
     // Synchronized output (DEC 2026): terminals that know it show the frame at once; the rest ignore the mode.
-    const cursor = box || cols < MIN_COLS || rows < MIN_ROWS ? '\x1b[?25l' :
+    const cursor = picker || cols < MIN_COLS || rows < MIN_ROWS ? '\x1b[?25l' :
       `\x1b[${rows - 1};${composer(view.input, cols, view.inputCursor).column}H\x1b[?25h`;
     output.write('\x1b[?2026h' + lines.map((l, i) => `\x1b[${i + 1};1H${l}`).join('') +
-      (box ? floatingBox(box, cols, rows, theme) : '') + cursor + '\x1b[?2026l');
+      (box ? floatingBox(box, cols, rows, palette) : '') + cursor + '\x1b[?2026l');
     choiceVisible = !!pending && cols >= MIN_COLS && rows >= MIN_ROWS;
   };
   const draw = () => { if (!closed) timer ??= setTimeout(paint, FRAME_MS); };
@@ -181,8 +193,12 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   };
   const approve = async (tool: string, args: Record<string, unknown>, prompt: string): Promise<Approval> => {
     const signal = controller.signal;
-    const key = approvalKey(tool, args);
     if (closed || signal.aborted) return 'rejected';
+    if (tool === 'update_memory') {
+      say({ text: T.memoryApproval(args), tone: 'ask' });
+      return await choose(2) === 1 && !signal.aborted ? 'allowed' : 'rejected';
+    }
+    const key = approvalKey(tool, args);
     if (grants.has(key)) return 'allowed';
     const review = config.approval === 'smart' ? await reviewApproval(o.provider, prompt, tool, args, signal) : undefined;
     if (closed || signal.aborted) return 'rejected';
@@ -238,8 +254,11 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       const delta = ARROWS[key] ?? SCROLL[key]?.(7);
       if (delta) picker.index = Math.min((picker.themes ? themes : choices).length - 1, Math.max(0, index + Math.sign(delta)));
       if (key === '\r' || key === '\n') {
-        if (picker.themes) { theme = themes[index]; picker = undefined; }
-        else { selected = index; void openPicker(); }
+        if (picker.themes) {
+          picker = undefined;
+          try { o.store.setTheme(themes[index]); theme = themes[index]; }
+          catch { say({ text: T.themeSaveFailed, tone: 'error' }); }
+        } else { selected = index; void openPicker(); }
       }
       return;
     }
@@ -282,7 +301,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       prompts.push(p.content.startsWith('/') ? '/' + p.content : p.content);
       if (hasTurn) say({ text: T.turnDivider, tone: 'dim' });
       hasTurn = true;
-      say({ text: T.tuiPrompt + p.content, tone: 'accent' });
+      say({ text: T.tuiPrompt + p.content + (p.attachment ? '\n' + attachmentLabel(p.attachment) : ''), tone: 'accent' });
     }
     if (type === 'assistant/message' || type === 'assistant/attempt') {
       if (!current && p.content) say({ text: T.assistantEntry + p.content, tone: 'plain' });
@@ -304,7 +323,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     for (const { type, payload } of o.store.conversation(sessionId)) entry(type, payload);
   };
 
-  const turn = async (prompt: string) => {
+  const turn = async ({ prompt, attachment }: Queued) => {
     busy = true;
     step = 0;
     controller = new AbortController();
@@ -317,13 +336,18 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           if (type === 'request/header') { step = payload.step; draw(); }
           entry(type, payload);
         },
-      }, prompt);
+      }, prompt, attachment);
     } catch (e) {
       say({ text: 'error: ' + (e instanceof Error ? e.message : String(e)), tone: 'error' });
     }
     busy = false;
     applyStartupModel();
     draw();
+    if (!controller.signal.aborted) pickUpQueued();
+  };
+
+  const pickUpQueued = () => {
+    if (!closed && !busy && queue.length) void turn(queue.shift()!);
   };
 
   return new Promise<void>((resolve) => {
@@ -361,13 +385,13 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           const rows = SCROLL[seq];
           const arrow = ARROWS[seq];
           if (seq === '\x1b[5~' || seq === '\x1b[6~') scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
-          else if (commandsOpen()) {
+          else if (commandsOpen() && (seq === '\x1b' || arrow || rows)) {
             if (seq === '\x1b') { text = ''; caret = 0; }
-            else if (arrow || rows) commandIndex = Math.max(0, Math.min(COMMANDS.length - 1, commandIndex + (arrow ?? Math.sign(rows(1)))));
+            else commandIndex = Math.max(0, Math.min(matchingCommands().length - 1, commandIndex + (arrow ?? Math.sign(rows!(1)))));
           } else if (!pending && arrow) recall(arrow);
           else if (!pending && (seq === '\x1b[D' || seq === '\x1bOD')) caret = left();
           else if (!pending && (seq === '\x1b[C' || seq === '\x1bOC')) caret = right();
-          else if (!pending && seq === '\x1b[3~') text = text.slice(0, caret) + text.slice(right());
+          else if (!pending && seq === '\x1b[3~') { text = text.slice(0, caret) + text.slice(right()); commandIndex = 0; }
           else if (!pending && text && rows?.(1) === -Infinity) caret = 0;
           else if (!pending && text && rows?.(1) === Infinity) caret = text.length;
           else if (rows) scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
@@ -377,17 +401,20 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
         if (c === '\x07') { // Ctrl+Enter (or Ctrl+G on legacy terminals)
           const prompt = text.trim();
           if (!pending && prompt && (!prompt.startsWith('/') || prompt.startsWith('//'))) {
-            queue.push(prompt.startsWith('//') ? prompt.slice(1) : prompt);
+            queue.push({ prompt: prompt.startsWith('//') ? prompt.slice(1) : prompt, attachment: attached });
+            attached = undefined;
             queues.set(sessionId, queue);
             text = '';
             caret = 0;
             historyIndex = undefined;
+            pickUpQueued();
           } else if (!pending && prompt) say({ text: T.tuiQueueCommands, tone: 'dim' });
           continue;
         }
         if (c === '\x19') { // Ctrl+Y: move next prompt into empty composer for explicit Enter
-          if (!busy && !pending && !text && queue.length) {
-            const prompt = queue.shift()!;
+          if (!busy && !pending && !text && !attached && queue.length) {
+            const { prompt, attachment } = queue.shift()!;
+            attached = attachment;
             text = prompt.startsWith('/') ? '/' + prompt : prompt;
             caret = text.length;
             historyIndex = undefined;
@@ -397,9 +424,11 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
         }
         if (c === '\t') {
           if (!pending && commandsOpen() && output.columns >= MIN_COLS && output.rows >= MIN_ROWS) {
-            const command = COMMANDS[commandIndex];
-            text = command + (CHAT_COMMANDS.find((item) => item.name === command)?.syntax ? ' ' : '');
-            caret = text.length;
+            const command = matchingCommands()[commandIndex];
+            if (command) {
+              text = command + ' ';
+              caret = text.length;
+            }
           }
           continue;
         }
@@ -414,8 +443,9 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           if (choiceVisible && key === chunk && choice > 0 && choice <= pending.count) pending.finish(choice);
         }
         else if (c === '\r') {
-          if (commandsOpen() && (output.columns < MIN_COLS || output.rows < MIN_ROWS)) continue;
-          const line = commandsOpen() ? COMMANDS[commandIndex] : text.trim();
+          const menuVisible = commandsOpen() && output.columns >= MIN_COLS && output.rows >= MIN_ROWS;
+          if (!menuVisible && text === '/') continue;
+          const line = (menuVisible ? matchingCommands()[commandIndex] : undefined) ?? text.trim();
           if (busy || !line) continue;
           const escaped = line.startsWith('//');
           text = '';
@@ -425,6 +455,13 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           if (line === '/exit') return restore();
           if (line === '/themes') { picker = { themes: true, index: themes.indexOf(theme) }; continue; }
           if (line === '/model') { picker = { providers: true, index: active }; continue; }
+          const fileCommand = attachmentCommand(line, o.cwd, attached);
+          if (fileCommand) {
+            attached = fileCommand.pending;
+            top = undefined;
+            say({ text: fileCommand.message, tone: 'accent' });
+            continue;
+          }
           if (line.startsWith('/') && !escaped) {
             const result = handleChatCommand(line, { cwd: o.cwd, configPath: o.runtimePaths?.configPath,
               dbPath: o.runtimePaths?.dbPath ?? '(unavailable)', config, store: o.store, sessionId });
@@ -440,10 +477,14 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           }
           const local = sessionCommand(line, o.store, o.cwd, sessionId, o.provider.model);
           if (local) {
-            if (local.next) { grants.clear(); sessionId = local.next; loadChat(); }
+            if (local.next) { grants.clear(); attached = undefined; sessionId = local.next; loadChat(); }
             top = undefined;
             say({ text: local.message, tone: 'accent' });
-          } else void turn(escaped ? line.slice(1) : line);
+          } else {
+            const attachment = attached;
+            attached = undefined;
+            void turn({ prompt: escaped ? line.slice(1) : line, attachment });
+          }
         } else if (c === '\x7f' || c === '\b') {
           const start = left();
           text = text.slice(0, start) + text.slice(caret);

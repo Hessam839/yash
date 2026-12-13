@@ -23,7 +23,7 @@ npm link
 
 فرمان‌های گفتگو: `/help`، `/help <command>` و `/help config` برای راهنما و تنظیمات مؤثر؛ `/status` برای وضعیت workspace و نشست؛ `/log [session-id]` برای خلاصهٔ آخرین نوبت؛ `/name <name>`، `/save`، `/sessions`، `/load <id-or-name>` و `/new` برای مدیریت نشست؛ و `/approve [ask|smart|allow|disable]` برای حالت تأیید. این فرمان‌ها محلی‌اند و به مدل فرستاده نمی‌شوند. `/model` و `/commands` فقط در گفتگوی تمام‌صفحه (TUI) در دسترس‌اند؛ `/exit` گفتگو را می‌بندد.
 
-در TUI، `/commands` یا تایپ `/` منوی فرمان را باز می‌کند. با ↑/↓ گزینه را انتخاب کنید و Tab را بزنید تا فقط به پیش‌نویس افزوده شود؛ Tab فرمان را اجرا نمی‌کند. برای فرمان پارامتردار، متن را کامل کنید و سپس Enter بزنید. Enter هنگام باز بودن منو همچنان فرمان برجسته را اجرا می‌کند. فرمان ناشناخته مانند `/missing` پاسخ محلی می‌دهد؛ برای فرستادن متن آغازشونده با slash به مدل، آن را با `//` شروع کنید (مثلاً `//missing`). راهنمای کامل در [مرجع YASH](docs/reference.md) است. نشست‌ها خودکار در SQLite ذخیره می‌شوند.
+در TUI، `/commands` یا تایپ `/` منوی فرمان را باز می‌کند. برای فیلتر، چند حرف از ابتدای نام فرمان را بعد از `/` بنویسید (مثلاً `/mo`). با ↑/↓ گزینه را انتخاب کنید و Tab را بزنید تا فقط به پیش‌نویس افزوده شود؛ Tab فرمان را اجرا نمی‌کند. برای فرمان پارامتردار، متن را کامل کنید و سپس Enter بزنید. Enter هنگام باز بودن منو همچنان فرمان برجسته را اجرا می‌کند. فرمان ناشناخته مانند `/missing` پاسخ محلی می‌دهد؛ برای فرستادن متن آغازشونده با slash به مدل، آن را با `//` شروع کنید (مثلاً `//missing`). راهنمای کامل در [مرجع YASH](docs/reference.md) است. نشست‌ها خودکار در SQLite ذخیره می‌شوند.
 
 اندازه‌گیری‌های اجرا روی دو پروتکل در [یافته‌های پژوهشی](docs/research/yash-findings.md) ثبت شده‌اند. Linux و macOS در این انتشار تأیید نشده‌اند.
 
@@ -36,7 +36,7 @@ npm link
 - **یک فرایند، بدون وابستگی npm در زمان اجرا.** توسعه با اجرای مستقیم `.ts` روی Node ≥ 24؛ بستهٔ Windows جاوااسکریپت کامپایل‌شده و SQLite داخلی Node را دارد.
 - **لاگ تنها منبع حقیقت است.** هر رویداد یک ردیف در جدول append-only است. تاریخچهٔ گفتگو، ادامهٔ نشست و متریک‌ها همه از همان جدول ساخته می‌شوند.
 - **دو پروتکل provider:** OpenAI Chat Completions و Anthropic Messages، هر دو با استریم و tool calling.
-- **شش ابزار:** `read_file`، `list_dir`، `ask_user`، `write_file`، `edit_file`، `run_shell`. `ask_user` یک سؤال چندگزینه‌ای می‌پرسد؛ سه ابزار آخر تابع سیاست تأیید هستند.
+- **هفت ابزار:** `read_file`، `list_dir`، `ask_user`، `write_file`، `edit_file`، `run_shell`، `update_memory`. `ask_user` یک سؤال چندگزینه‌ای می‌پرسد؛ `update_memory` برای هر یادداشت تأیید جداگانه می‌گیرد.
 - **قابل آزمون توسط عامل دیگر:** با `--script` پاسخ‌های مدل از فایل JSON خوانده می‌شود و بقیهٔ هارنس واقعی اجرا می‌شود؛ خروجی `--json` و کد خروج قرارداد ثابت دارند.
 - **زبان رابط:** فقط انگلیسی. ترمینال‌های Windows متن فارسی را برعکس یا با جعبهٔ خالی نشان می‌دهند ([`spikes/001-tui-bidi`](spikes/001-tui-bidi/README.md)). دادهٔ فارسی (درخواست کاربر، پاسخ مدل، نام فایل) بدون تغییر ذخیره و استریم می‌شود. تاریخ‌ها ISO-8601 UTC.
 - **همهٔ تنظیم‌ها در یک فایل کانفیگ** و ثبت‌شده در لاگ هر نوبت.
@@ -75,7 +75,16 @@ npm link
 
 `provider_name` is an optional TUI label. When blank or omitted, the header shows the API protocol name.
 
-In full-screen chat, press **Ctrl+Enter** to queue the draft, even while a reply is running. Use **Ctrl+G** if your terminal cannot distinguish Ctrl+Enter from Enter. When idle, clear the composer and press **Ctrl+Y** to load the oldest queued prompt. Review it, then press **Enter** to send. Nothing is sent automatically. Each session's queue lasts until exit.
+In full-screen chat, press **Ctrl+Enter** to queue the draft. Use **Ctrl+G** if your terminal cannot distinguish Ctrl+Enter from Enter. Queued prompts start automatically in first-in, first-out order, one turn at a time. If chat is idle, the first prompt starts immediately. Tool approvals still apply, and unqueued drafts stay in the composer. **Ctrl+C** cancels the current turn and pauses pickup. Press **Ctrl+Y** with an empty composer to load the next queued prompt, then **Enter** to resume. Each session's queue lasts until exit.
+
+**Attachments:** In interactive chat, enter `/attach "G:\yash-tui-problem.JPG"`, then
+send your question. One pending file per prompt: JPEG/PNG up to 4 MiB or UTF-8
+text up to 16 KiB. Use `/detach` before sending to remove it. Image attachments
+require an image-capable model. Sending shares the file with the active provider
+and saves a copy under `.yash/attachments/` (images) or in session history (text). Later turns do not resend the file. Do not attach secrets or private files
+you do not want sent or stored.
+
+**Themes:** In full-screen chat, open `/themes` and use ↑/↓ to preview any of 10 palettes live. Press **Enter** to apply and save the palette for future launches in this workspace, or **Esc** to discard the preview. No restart needed.
 
 **Numbered questions:** YASH can ask you to pick one of 2–9 choices. Press its number in full-screen chat, or type the number and press **Enter** in line mode. Without a terminal, YASH does not choose for you.
 
@@ -85,7 +94,10 @@ In full-screen chat, press **Ctrl+Enter** to queue the draft, even while a reply
 `YASH_MEMORY.md` in your workspace root for project decisions and conventions.
 YASH reloads both on each turn. Each file must be UTF-8 and at most 4 KiB.
 Notes are sent to the active model as reference data; do not put secrets in them.
-YASH does not write memory automatically.
+YASH can propose saving one verified lesson or preference with `update_memory`.
+Project notes apply only to this workspace; global notes apply across workspaces.
+Each append needs explicit confirmation, even with `--yes`. Changes load on the
+next turn. Edit the Markdown files directly to correct or remove notes.
 
 At chat or task startup, YASH detects the OS and checks `PATH` for common CLIs such as `git`, `gh`, `hf`, and `bw`. The model sees their names and can request them through `run_shell`; normal approval rules still apply. Detection does not run the tools or check login status.
 

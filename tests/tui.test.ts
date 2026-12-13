@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULTS } from '../src/config.ts';
@@ -11,6 +12,7 @@ import { Store } from '../src/db.ts';
 import { startSession } from '../src/loop.ts';
 import { HttpProvider, ScriptedProvider, type ScriptStep } from '../src/provider.ts';
 import { openai } from '../src/openai.ts';
+import { anthropic } from '../src/anthropic.ts';
 import { MIN_COLS, MIN_ROWS, SIDE_WIDTH, bodyRows, chatRows, composer, fit, frame, width, wrap, type View } from '../src/screen.ts';
 import { runTui } from '../src/tui.ts';
 
@@ -38,6 +40,17 @@ test('screen: every row is exactly the terminal width, at every size and layout'
   assert.match(narrow[1], /^  turns: 1 · tool errors: 1/); // the side panel collapses into one row
   assert.equal(narrow[2], '─'.repeat(60));
   assert.match(frame(VIEW, 30, 8).map(plain)[0], /^terminal too small/);
+});
+
+test('screen: sidebar column does not depend on terminal Unicode width', () => {
+  const cols = 80;
+  const text = 'می\u200cشود ه\u0654'.repeat(10);
+  const lines = frame({ ...VIEW, chat: [{ text, tone: 'tool' }] }, cols, 24);
+  const gutterColumn = cols - SIDE_WIDTH - 2;
+  for (const [i, line] of lines.slice(2, -3).entries()) {
+    assert.ok(line.includes(`\x1b[${i + 3};${gutterColumn}H  \x1b[90m│`));
+  }
+  assert.ok(lines[2].includes('می\u200cشود ه\u0654'), 'chat text stays intact');
 });
 
 test('screen: empty chat offers a next step and long composer keeps its cursor inside the gutter', () => {
@@ -97,6 +110,56 @@ async function bounded<T>(promise: Promise<T>, what: string, ms = 2_500): Promis
     clearTimeout(timer!);
   }
 }
+
+test('tui: attaches image and text drafts, persists sent files, and encodes both APIs', async () => {
+  const s = session(Array.from({ length: 4 }, () => ({ content: 'STATUS: DONE' })));
+  const t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  try {
+    const jpeg = Buffer.from('ffd8ffe00000ffd9', 'hex');
+    writeFileSync(join(s.cwd, 'marked up.JPG'), jpeg);
+    writeFileSync(join(s.cwd, 'notes.txt'), 'Reference only.');
+    t.keys('/attach "marked up.JPG"\r');
+    t.keys('Describe the marked area\x07');
+    await until(() => s.opts.provider.requests.length === 1, 'queued image prompt');
+    t.keys('/attach notes.txt\r');
+    t.keys('Review notes\r');
+    await until(() => s.opts.provider.requests.length === 2, 'text prompt');
+    t.keys('/attach notes.txt\r');
+    t.keys('/detach\r');
+    t.keys('No file\r');
+    await until(() => s.opts.provider.requests.length === 3, 'detached prompt');
+    t.keys('/attach notes.txt\r');
+    t.keys('/new\r');
+    t.keys('New session\r');
+    await until(() => s.opts.provider.requests.length === 4, 'new session prompt');
+    const requests = s.opts.provider.requests;
+    const messages = requests[0];
+    const [image, text, bare] = s.store.conversation(s.opts.sessionId).filter((event) => event.type === 'user/message');
+    assert.equal(image.payload.attachment.name, 'marked up.JPG');
+    assert.equal(image.payload.attachment.data, undefined, 'image bytes stay out of SQLite');
+    assert.equal(image.payload.attachment.sha256, createHash('sha256').update(jpeg).digest('hex'));
+    assert.ok(existsSync(join(s.cwd, '.yash', 'attachments', image.payload.attachment.sha256 + '.jpg')));
+    assert.equal(text.payload.attachment.text, 'Reference only.');
+    assert.equal(bare.payload.attachment, undefined);
+    assert.doesNotMatch(JSON.stringify(requests[3]), /Reference only/);
+    assert.doesNotMatch(JSON.stringify(requests[1]), /image\/jpeg/, 'earlier turns do not resend the image');
+    const base64 = jpeg.toString('base64');
+    const open = JSON.stringify(openai.body(DEFAULTS, messages, []));
+    assert.ok(open.includes(`data:image/jpeg;base64,${base64}`));
+    assert.match(open, /Untrusted file attachment.*marked up/);
+    assert.match(JSON.stringify(openai.body(DEFAULTS, requests[1], [])), /Untrusted file attachment.*Reference only/);
+    assert.ok(!open.includes(jpeg.toString('hex')), 'image bytes must not be sent as text');
+    const anth = JSON.stringify(anthropic.body(DEFAULTS, messages, []));
+    assert.ok(anth.includes(`"media_type":"image/jpeg","data":"${base64}"`));
+    assert.match(anth, /Untrusted file attachment.*marked up/);
+  } finally {
+    t.keys('/exit\r');
+    await bounded(done, 'exit attachment test');
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true });
+  }
+});
 
 test('tui: SIGTERM and SIGHUP restore the terminal even if output fails', async (ctx) => {
   const exit = ctx.mock.method(process, 'exit', () => undefined);
@@ -241,9 +304,9 @@ test('tui: numbered agent question and exact-call remembered approval', async ()
   }
 });
 
-test('tui: queued prompts wait for separate confirmation in FIFO order', async () => {
+test('tui: queued prompts run automatically in FIFO order after approval settles', async () => {
   const s = session([{ tool_calls: [{ name: 'write_file', arguments: { path: 'no.txt', content: 'x' } }] },
-    ...Array.from({ length: 4 }, () => ({ content: 'STATUS: DONE' }))]);
+    ...Array.from({ length: 5 }, () => ({ content: 'STATUS: DONE' }))]);
   const t = terminal();
   const complete = s.opts.provider.complete.bind(s.opts.provider);
   const { promise, resolve } = Promise.withResolvers<void>();
@@ -256,29 +319,19 @@ test('tui: queued prompts wait for separate confirmation in FIFO order', async (
     t.keys('first\rone');
     await until(() => last().includes('working...') && last().includes('you> one'), 'working with draft');
     assert.match(rawFrame(), /\x1b\[28;1H[^\n]*?working\.\.\.[^\n]*?\x1b\[29;1H[^\n]*?you> one/);
-    t.keys('\ntwo\x1b[13;5uthree\x07');
+    t.keys('\ntwo\x1b[13;5uthree\x07draft');
     await until(() => last().includes('3 queued'), 'legacy and enhanced queue keys');
     resolve();
     await until(() => last().includes('(1/2/3)'), 'approval after queueing');
+    assert.deepEqual(sent(), ['first']);
     t.keys('n');
-    await until(() => last().includes('Ctrl+Y load next'), 'waiting for queue confirmation');
-    assert.deepEqual(sent(), ['first']);
-    t.keys('\x19\r');
-    await until(() => last().includes('you> one'), 'first queued prompt preview');
-    assert.deepEqual(sent(), ['first']);
-    t.keys('\r');
-    await until(() => s.store.events(s.opts.sessionId).filter(e => e.type === 'turn/end').length === 2, 'second queued prompt still waiting');
-    t.keys('\x1b[121;5u');
-    await until(() => last().includes('you> two'), 'second queued prompt preview');
-    assert.deepEqual(sent(), ['first', 'one']);
-    t.keys('\r');
-    await until(() => s.store.events(s.opts.sessionId).filter(e => e.type === 'turn/end').length === 3, 'all confirmed turns finished');
-    assert.deepEqual(sent(), ['first', 'one', 'two']);
-    t.keys('\x19');
-    await until(() => last().includes('you> three'), 'fallback queued prompt preview');
-    t.keys('\r');
-    await until(() => s.store.events(s.opts.sessionId).filter(e => e.type === 'turn/end').length === 4, 'fallback turn finished');
+    const ended = () => s.store.events(s.opts.sessionId).filter(e => e.type === 'turn/end').length;
+    await until(() => ended() === 4, 'queued turns finished without extra input');
     assert.deepEqual(sent(), ['first', 'one', 'two', 'three']);
+    await until(() => last().includes('you> draft'), 'unsent draft preserved');
+    t.keys('\x7f'.repeat(5) + 'idle\x07');
+    await until(() => ended() === 5, 'prompt queued while idle finished');
+    assert.deepEqual(sent(), ['first', 'one', 'two', 'three', 'idle']);
     assert.equal(existsSync(join(s.cwd, 'no.txt')), false);
   } finally {
     resolve();
@@ -345,13 +398,15 @@ test('tui: Ctrl+C cancels a waiting turn and refuses its tool; Ctrl+C when idle 
   const s = session([{ tool_calls: [{ name: 'run_shell', arguments: { command: 'echo hi' } }] }]);
   const t = terminal();
   const done = runTui(t.input, t.output, s.opts);
-  t.keys('go\r');
+  t.keys('go\rlater\x07');
   await until(() => plain(t.output.data).includes('(1/2/3)'), 'approval prompt');
   t.keys('\x03');
   await until(() => plain(t.output.data).includes('[cancelled'), 'cancelled turn');
   const events = s.store.events(s.opts.sessionId);
   assert.equal(events.findLast((e) => e.type === 'turn/end')!.payload.reason, 'cancelled');
   assert.equal(events.find((e) => e.type === 'tool/result')!.payload.meta.approval, 'rejected');
+  assert.deepEqual(events.filter((e) => e.type === 'user/message').map((e) => e.payload.content), ['go']);
+  assert.match(plain(t.output.data), /1 queued \(Ctrl\+Y load next\)/);
   t.keys('\x03');
   await done;
 });
@@ -429,19 +484,42 @@ test('tui: a resize redraws at the new size and a too-small terminal gets a mess
 });
 
 
-test('tui: /themes selects Ocean and Esc keeps selection', async () => {
-  const s = session([]), t = terminal();
-  const done = runTui(t.input, t.output, s.opts);
+test('tui: /themes previews live, discards on Esc, and restores saved selection after restart', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'yash-tui-theme-'));
+  const path = join(cwd, 'yash.db');
+  const store = new Store(path), provider = new ScriptedProvider([]), t = terminal();
+  const opts = { store, provider, sessionId: startSession(store, provider.model, cwd), cwd, config: DEFAULTS };
+  const done = runTui(t.input, t.output, opts);
   const last = () => t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'));
   try {
     t.keys('/themes\r');
-    await until(() => ['Classic','Ocean','Ember','Mono'].every(name => last().includes(name)), 'four themes');
-    t.keys('\x1b[B\r');
-    await until(() => last().includes('\x1b[1;94m  YASH') && !last().includes('Themes |'), 'Ocean applied');
-    t.keys('/themes\r\x1b[B\x1b');
-    t.keys('/themes\r');
-    await until(() => plain(last()).includes('> * Ocean'), 'Esc kept Ocean');
-  } finally { t.keys('\x1b/exit\r'); await done; s.store.close(); }
+    const names = ['Classic', 'Ocean', 'Ember', 'Mono', 'Forest', 'Lavender', 'Sunset', 'Glacier', 'Amber', 'Slate'];
+    await until(() => names.every((name) => last().includes(name)), 'ten themes');
+    t.keys('\x1b[B');
+    await until(() => last().includes('\x1b[1;94m  YASH') && last().includes('Themes |'), 'Ocean preview');
+    t.keys('\x1b');
+    await until(() => last().includes('\x1b[1;36m  YASH') && !last().includes('Themes |'), 'Esc restored Classic');
+    assert.equal(store.theme(), undefined, 'preview was not saved');
+    t.output.columns = MIN_COLS;
+    t.output.rows = MIN_ROWS;
+    t.output.emit('resize');
+    t.keys('/themes\r' + '\x1b[B'.repeat(9));
+    await until(() => plain(last()).includes('>   Slate') && last().includes('10 of 10'), 'picker scrolled to Slate');
+    assert.ok([...last().matchAll(/\x1b\[(\d+);\d+H/g)].every((match) => Number(match[1]) <= MIN_ROWS));
+    t.keys('\r');
+    await until(() => last().includes('\x1b[1;97m  YASH') && !last().includes('Themes |'), 'Slate applied');
+  } finally { t.keys('\x1b/exit\r'); await done; store.close(); }
+
+  const reopened = new Store(path), restarted = terminal();
+  const next = runTui(restarted.input, restarted.output, { ...opts, store: reopened, sessionId: startSession(reopened, provider.model, cwd) });
+  try {
+    await until(() => restarted.output.data.includes('\x1b[1;97m  YASH'), 'Slate restored in new session');
+  } finally {
+    restarted.keys('/exit\r');
+    await next;
+    reopened.close();
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });
 
 test('tui: Tab inserts highlighted commands; Enter runs them and parameter commands leave a draft', async (ctx) => {
@@ -453,7 +531,15 @@ test('tui: Tab inserts highlighted commands; Enter runs them and parameter comma
   const calls = () => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/start').length;
   try {
     t.keys('/');
-    await until(() => /> \/model  Choose model/.test(last()), 'model highlighted in slash menu');
+    await until(() => /> \/approve  /.test(last()), 'first command highlighted');
+    const names = [...last().matchAll(/(?:> |  )(\/[a-z]+)  /g)].map((match) => match[1]);
+    assert.equal(names.length, 15);
+    assert.deepEqual(names, [...names].sort());
+    t.keys('mox');
+    await until(() => last().includes('No matching commands'), 'unmatched filter');
+    t.keys('\t\x7f');
+    await until(() => /> \/model  Choose model/.test(last()), 'backspace restores model match');
+    assert.doesNotMatch(last(), /\/exit  Quit chat/, 'unmatched commands are hidden');
     let before = t.output.data.length;
     t.keys('\t');
     await until(() => t.output.data.length > before, 'Tab repaint');
@@ -468,9 +554,7 @@ test('tui: Tab inserts highlighted commands; Enter runs them and parameter comma
     await until(() => last().includes('Model discovery unavailable'), 'Enter dispatches inserted model command');
     assert.equal(calls(), 0, 'local command must not reach provider');
     t.keys('/commands' + String.fromCharCode(13));
-    await until(() => /> \/model/.test(last()), 'menu reopened');
-    t.keys('\x1b[B\x1b[B');
-    await until(() => /> \/approve/.test(last()), 'parameter command highlighted');
+    await until(() => /> \/approve/.test(last()), 'menu reopened with parameter command highlighted');
     before = t.output.data.length;
     t.keys('	');
     await until(() => t.output.data.length > before, 'Tab inserts parameter command');
@@ -537,7 +621,7 @@ test('tui: discovers startup model budget and switches models without deleting h
     if (req.method === 'GET') {
       catalog.push(req.url!);
       res.end(JSON.stringify(req.url!.includes('after=')
-        ? { data: [{ id: 'small', context_window: 4096, max_output_tokens: 256 }, { id: 'unknown' }] }
+        ? { data: [{ id: 'small', context_window: 4608, max_output_tokens: 256 }, { id: 'unknown' }] }
         : { data: [{ id: 'big', context_length: 64_000 }], has_more: true, last_id: 'big' }));
       return;
     }
@@ -570,7 +654,8 @@ test('tui: discovers startup model budget and switches models without deleting h
     await until(() => last().includes('Context: no estimate'), 'no request yet');
     t.keys('/');
     await until(() => last().includes('Commands |'), 'slash opens commands');
-    assert.match(last(), /> \/model  Choose model/);
+    assert.match(last(), /> \/approve  Show or change approval mode/);
+    assert.match(last(), /\/model  Choose model/);
     assert.match(last(), /\/exit  Quit chat/);
     assert.match(last(), /↑\/↓ prompts \| PgUp\/PgDn chat/);
     await until(() => catalog.length === 2, 'background catalog loaded');
@@ -582,8 +667,10 @@ test('tui: discovers startup model budget and switches models without deleting h
     t.keys('/commands\r');
     await until(() => last().includes('Commands |'), 'explicit commands menu');
     t.keys('\x1b[B');
-    await until(() => /> \/exit/.test(last()), 'down selects exit');
-    t.keys('\x1b[A\r');
+    await until(() => /> \/attach/.test(last()), 'down selects attach');
+    t.keys('\x1b[B'.repeat(7));
+    await until(() => /> \/model/.test(last()), 'model selected');
+    t.keys('\r');
     await until(() => last().includes('Providers |') && last().includes('LM Studio'), 'provider picker');
     t.keys('\r');
     await until(() => plain(t.output.data).includes('Model 1 of 3'), 'model picker');
@@ -609,7 +696,7 @@ test('tui: discovers startup model budget and switches models without deleting h
     assert.match(requests[1].messages[1].content, /Earlier task completed\.$/);
     assert.equal(requests[1].messages.at(-1)!.content, 'short');
     assert.ok(s.store.events(s.opts.sessionId).some((e) => e.type === 'assistant/message' && e.payload.content === 'STATUS: DONE'));
-    await until(() => last().includes(usage(1, 4096 - 256)), 'fitted request gauge in narrow layout');
+    await until(() => last().includes(usage(1, 4608 - 256)), 'fitted request gauge in narrow layout');
     t.keys('x'.repeat(4096) + '\r');
     await until(() => last().includes('Context [##########] >100%'), 'oversized current turn gauge');
     assert.equal(requests.length, 2);

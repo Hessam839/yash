@@ -1,3 +1,4 @@
+import { attachmentText } from './attachments.ts';
 import type { Wire } from './provider.ts';
 import type { Message, ToolCall, Usage } from './types.ts';
 
@@ -8,7 +9,10 @@ const toWire = (m: Message) =>
         ...(m.tool_calls ? { tool_calls: m.tool_calls.map((c) => ({ id: c.id, type: 'function', function: { name: c.name, arguments: c.arguments } })) } : {}) }
     : m.role === 'tool'
       ? { role: m.role, tool_call_id: m.tool_call_id, content: m.content }
-      : { role: m.role, content: m.content };
+      : m.role === 'user' && m.attachment
+        ? { role: m.role, content: [{ type: 'text', text: m.content }, { type: 'text', text: attachmentText(m.attachment) },
+            ...(m.attachment.kind === 'image' ? [{ type: 'image_url', image_url: { url: `data:${m.attachment.mime};base64,${Buffer.from(m.attachment.data, 'hex').toString('base64')}` } }] : [])] }
+        : { role: m.role, content: m.content };
 
 // OpenAI Chat Completions: POST {base}/chat/completions. finish_reason already uses the harness vocabulary.
 export const openai: Wire = {

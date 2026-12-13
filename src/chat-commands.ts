@@ -15,19 +15,21 @@ type Command = { name: string; summary: string; syntax?: string; support: 'local
 
 // One typed catalog drives help and documents where each command is handled.
 export const CHAT_COMMANDS: readonly Command[] = [
+  { name: '/approve', summary: 'Show or change approval mode', syntax: '/approve [ask|smart|allow|disable]', support: 'dispatch' },
+  { name: '/attach', summary: 'Attach a JPEG, PNG, or UTF-8 text file to the next prompt (interactive chat)', syntax: '/attach <path>', support: 'dispatch' },
+  { name: '/commands', summary: 'Open the command menu', support: 'tui' },
+  { name: '/detach', summary: 'Remove the pending attachment (interactive chat)', support: 'dispatch' },
+  { name: '/exit', summary: 'Quit chat', support: 'dispatch' },
   { name: '/help', summary: 'Show command help', syntax: '/help [command|config]', support: 'local' },
-  { name: '/status', summary: 'Show current workspace and session status', support: 'local' },
+  { name: '/load', summary: 'Load a workspace session', syntax: '/load <id-or-name>', support: 'dispatch' },
   { name: '/log', summary: 'Summarize the latest turn', syntax: '/log [session-id]', support: 'local' },
+  { name: '/model', summary: 'Choose a model', support: 'tui' },
   { name: '/name', summary: 'Name this session', syntax: '/name <name>', support: 'dispatch' },
+  { name: '/new', summary: 'Start a new session', support: 'dispatch' },
   { name: '/save', summary: 'Save a named marker in the session’s local SQLite history (not an export or backup)', support: 'dispatch' },
   { name: '/sessions', summary: 'List workspace sessions', support: 'dispatch' },
-  { name: '/load', summary: 'Load a workspace session', syntax: '/load <id-or-name>', support: 'dispatch' },
-  { name: '/new', summary: 'Start a new session', support: 'dispatch' },
-  { name: '/approve', summary: 'Show or change approval mode', syntax: '/approve [ask|smart|allow|disable]', support: 'dispatch' },
+  { name: '/status', summary: 'Show current workspace and session status', support: 'local' },
   { name: '/themes', summary: 'Choose a color theme', support: 'tui' },
-  { name: '/model', summary: 'Choose a model', support: 'tui' },
-  { name: '/commands', summary: 'Open the command menu', support: 'tui' },
-  { name: '/exit', summary: 'Quit chat', support: 'dispatch' },
 ];
 
 const safe = (value: unknown) => String(value ?? '')

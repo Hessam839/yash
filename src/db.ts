@@ -25,7 +25,8 @@ export class Store {
         session_id TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL, ts TEXT NOT NULL,
         type TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id, seq));
       CREATE TABLE IF NOT EXISTS session_names(
-        session_id TEXT PRIMARY KEY REFERENCES sessions(id), cwd TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(cwd, name));`);
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id), cwd TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(cwd, name));
+      CREATE TABLE IF NOT EXISTS preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL);`);
     // Audit log stays intact for metrics and crash recovery. Session replay reads only context fields.
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -43,6 +44,15 @@ export class Store {
       }
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); this.db.close(); throw e; }
+  }
+
+  theme(): string | undefined {
+    const value = this.db.prepare("SELECT value FROM preferences WHERE key = 'theme'").get()?.value;
+    return typeof value === 'string' ? value : undefined;
+  }
+
+  setTheme(theme: string): void {
+    this.db.prepare("INSERT INTO preferences(key, value) VALUES ('theme', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(theme);
   }
 
   createSession(id: string, model: string, cwd: string): void {

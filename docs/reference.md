@@ -149,16 +149,18 @@ yash sessions | log [نشست] | metrics [نشست] | config
 | `write_file` | `path`، `content` | بله | ساخت یا بازنویسی کامل؛ `.git`، `.yash` و `yash.config.json` رد می‌شوند |
 | `edit_file` | `path`، `old_text`، `new_text` | بله | جایگزینی یک تطابق دقیق در فایل UTF-8 موجود؛ `old_text` باید غیرخالی و یکتا باشد؛ `new_text` خالی یعنی حذف |
 | `run_shell` | `command` | بله | `cmd.exe` در Windows و `/bin/sh` در بقیه؛ کد خروج و خروجی ترکیبی |
+| `update_memory` | `scope`، `note` | هر بار، حتی با `--yes` | افزودن یک یادداشت تک‌خطی به `YASH_MEMORY.md` (`project`) یا `~/.yash/memory.md` (`global`)؛ سقف هر فایل ۴۰۹۶ بایت UTF-8 |
 
 مسیرها نسبت به پوشهٔ کاری‌اند و خروج از آن رد می‌شود. خروجی بلندتر از `max_output_chars` بریده می‌شود و نشانگر `[+N chars not shown]` می‌گیرد. مسیر `.yash` در ریشهٔ workspace از `list_dir` پنهان و برای ابزارهای فایل مسدود است. نوشتن بزرگ‌تر از `max_file_bytes` پیش از تغییر فایل رد می‌شود. نام‌های دستگاه Windows (مانند `NUL` و `CON`) در هر سه ابزار فایل رد می‌شوند.
 
 ## دیتابیس
 
-SQLite در حالت WAL، سه جدول:
+SQLite در حالت WAL، جدول‌های اصلی:
 
 ```sql
 sessions(id TEXT PRIMARY KEY, created_at TEXT, model TEXT, cwd TEXT)
 session_names(session_id TEXT PRIMARY KEY, cwd TEXT, name TEXT, UNIQUE(cwd, name))
+preferences(key TEXT PRIMARY KEY, value TEXT NOT NULL)
 events(session_id TEXT, seq INTEGER, ts TEXT, type TEXT, payload TEXT,
        PRIMARY KEY(session_id, seq))
 ```

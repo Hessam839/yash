@@ -14,7 +14,8 @@ import { HttpProvider, ScriptedProvider, type Wire } from './provider.ts';
 import { approvalKey, detectCliTools, type Approval, type AskUser } from './tools.ts';
 import { runTui } from './tui.ts';
 import { handleChatCommand } from './chat-commands.ts';
-import type { Provider } from './types.ts';
+import type { Attachment, Provider } from './types.ts';
+import { attachmentCommand, attachmentLabel } from './attachments.ts';
 
 const WIRES: Record<string, Wire> = { openai, anthropic };
 
@@ -174,6 +175,10 @@ if (!store) {
   const approve = async (tool: string, args: Record<string, unknown>, input: string): Promise<Approval> => {
     if (!process.stdin.isTTY) return 'unavailable';
     const signal = controller.signal;
+    if (tool === 'update_memory') {
+      const message = `\n${visible(T.memoryApproval(args))}\n${choicePrompt(2)}`;
+      return await choose(message, 2, signal) === 1 && !signal.aborted ? 'allowed' : 'rejected';
+    }
     const key = approvalKey(tool, args);
     if (signal.aborted) return 'rejected';
     if (grants.has(key)) return 'allowed';
@@ -184,7 +189,10 @@ if (!store) {
     return choice === 1 || choice === 2 ? 'allowed' : 'rejected';
   };
 
+  let attached: Attachment | undefined;
   const turn = async (input: string) => {
+    const attachment = attached;
+    attached = undefined;
     controller = new AbortController();
     busy = true;
     const result = await runTurn({
@@ -195,7 +203,7 @@ if (!store) {
         if (type === 'tool/call') process.stderr.write(T.toolCall(p.name, short(p.arguments)) + '\n');
         if (type === 'tool/result') process.stderr.write(T.toolResult(!p.is_error, p.content.length) + '\n');
       },
-    }, input).finally(() => { busy = false; });
+    }, input, attachment).finally(() => { busy = false; });
     if (flag.json) print(JSON.stringify({ session_id: sessionId, ...result }));
     else {
       process.stdout.write('\n');
@@ -222,6 +230,16 @@ if (!store) {
       const line = (process.stdin.isTTY ? await Promise.race([rl.question(T.prompt).catch(() => '/exit'), closed])
         : (await lines!.next()).value ?? '/exit').trim();
       if (line === '/exit') break;
+      if (!process.stdin.isTTY && /^\/(?:attach(?:\s|$)|detach$)/.test(line)) {
+        process.stderr.write('Attachments require interactive chat.\n');
+        continue;
+      }
+      const fileCommand = attachmentCommand(line, sessionCwd, attached);
+      if (fileCommand) {
+        attached = fileCommand.pending;
+        process.stderr.write(visible(fileCommand.message) + '\n');
+        continue;
+      }
       const escaped = line.startsWith('//');
       if (line === '/model' || line === '/themes' || line === '/commands') {
         process.stderr.write(`${line} is available in the full-screen chat only.\n`);
@@ -238,10 +256,11 @@ if (!store) {
       }
       const local = sessionCommand(line, store, cwd, sessionId, config.model ?? '');
       if (local) {
-        if (local.next) { grants.clear(); sessionId = local.next; }
+        if (local.next) { grants.clear(); attached = undefined; sessionId = local.next; }
         process.stderr.write(local.message + '\n');
         if (local.loaded && !flag.json) for (const { type, payload } of store.conversation(sessionId)) {
-          if (type === 'user/message' && !payload.synthetic) process.stdout.write(T.prompt + visible(payload.content) + '\n');
+          if (type === 'user/message' && !payload.synthetic) process.stdout.write(T.prompt + visible(payload.content) + '\n' +
+            (payload.attachment ? visible(attachmentLabel(payload.attachment)) + '\n' : ''));
           if (type === 'assistant/message' && payload.content) process.stdout.write(visible(payload.content) + '\n');
         }
         continue;

@@ -4,6 +4,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'no
 import { spawn, spawnSync } from 'node:child_process';
 import { SHELL_PIPE_DRAIN_GRACE_MS, type Config } from './config.ts';
 import type { ToolSchema } from './types.ts';
+import { appendMemory } from './memory.ts';
 
 export type Approval = 'allowed' | 'rejected' | 'unavailable';
 export type AskUser = (question: string, options: string[]) => Promise<number | undefined>;
@@ -173,6 +174,12 @@ const TOOLS: Tool[] = [
         return { content: 'No user choice received. Do not assume an answer.', is_error: true };
       return { content: JSON.stringify({ choice, option: options[choice - 1] }) };
     } }),
+  defineTool({ name: 'update_memory', description: 'Save one durable lesson or user preference for future turns. Global scope affects all workspaces. Requires confirmation each time. Never include secrets.', needsApproval: true,
+    parameters: obj({ scope: str('project or global'), note: str('One concise line to append') }),
+    run: ({ scope, note }, { cwd }) => {
+      appendMemory(cwd, scope, note);
+      return { content: `Note saved in ${scope} memory.` };
+    } }),
   defineTool({ name: 'read_file', description: 'Read a UTF-8 text file inside the workspace.', needsApproval: false,
     parameters: obj({ path: str('Path relative to the workspace') }),
     run: async ({ path }, { cwd, config, signal }) => {
@@ -256,9 +263,8 @@ export async function execute(name: string, argsJson: string, ctx: ToolCtx): Pro
   const args = bound.args;
   if (tool.needsApproval) {
     const mode = ctx.config.approval;
-    meta.approval = mode === 'allow' ? 'allowed' : mode === 'ask' || mode === 'smart'
-      ? await Promise.resolve().then(() => ctx.approve(name, args)).catch(() => 'unavailable')
-      : 'rejected';
+    meta.approval = mode === 'disable' ? 'rejected' : mode === 'allow' && name !== 'update_memory' ? 'allowed'
+      : await Promise.resolve().then(() => ctx.approve(name, args)).catch(() => 'unavailable');
     if (meta.approval !== 'allowed') return fail(`approval ${meta.approval}: ${name} was not executed`);
   }
   if (ctx.signal?.aborted) { meta.cancelled = true; return fail('cancelled: this tool was not executed.'); }

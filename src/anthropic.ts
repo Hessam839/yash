@@ -1,3 +1,4 @@
+import { attachmentText } from './attachments.ts';
 import { ProviderError, type Wire } from './provider.ts';
 import type { Message, ToolCall } from './types.ts';
 
@@ -19,7 +20,10 @@ function input(json: string): Record<string, unknown> {
 // Messages API shape: roles alternate, so neighbours with the same role are merged into one message.
 // That puts every tool_result of a step in one user message, with any following text after them.
 function blocksFor(m: Message): unknown[] {
-  if (m.role === 'user') return [{ type: 'text', text: m.content }];
+  if (m.role === 'user') return [{ type: 'text', text: m.content },
+    ...(m.attachment ? [{ type: 'text', text: attachmentText(m.attachment) }] : []),
+    ...(m.attachment?.kind === 'image' ? [{ type: 'image', source: { type: 'base64', media_type: m.attachment.mime,
+      data: Buffer.from(m.attachment.data, 'hex').toString('base64') } }] : [])];
   if (m.role === 'tool') return [{ type: 'tool_result', tool_use_id: m.tool_call_id, content: m.content, is_error: m.is_error }];
   if (m.role === 'assistant') return m.native ?? [
     ...(m.content.trim() ? [{ type: 'text', text: m.content }] : []), // empty text blocks are rejected

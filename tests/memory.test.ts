@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { loadMemory } from '../src/memory.ts';
+import { appendMemory, loadMemory } from '../src/memory.ts';
+import { execute } from '../src/tools.ts';
 import { Store } from '../src/db.ts';
 import { DEFAULTS } from '../src/config.ts';
 import { runTurn, startSession } from '../src/loop.ts';
@@ -36,4 +37,27 @@ test('loads scoped memory, reloads edits, and keeps notes out of saved user mess
     store.close();
     rmSync(root, { force: true, recursive: true });
   }
+});
+
+test('approved memory updates append in scope; allow mode still needs confirmation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'yash-memory-update-'));
+  const cwd = join(root, 'project');
+  try {
+    mkdirSync(cwd);
+    const args = JSON.stringify({ scope: 'project', note: 'Use PowerShell for line counts.' });
+    const config = { ...DEFAULTS, approval: 'allow' as const };
+    assert.equal((await execute('update_memory', args, { cwd, config, approve: async () => 'rejected' })).is_error, true);
+    assert.equal(loadMemory(cwd, root), '');
+    const ctx = { cwd, config, approve: async () => 'allowed' as const };
+    assert.equal((await execute('update_memory', args, ctx)).is_error, false);
+    assert.equal((await execute('update_memory', args, ctx)).is_error, false);
+    appendMemory(cwd, 'global', 'Use short replies.', root);
+    appendMemory(cwd, 'global', 'Use numbered questions.', root);
+    assert.throws(() => appendMemory(cwd, 'project', 'x'.repeat(4096), root), /limit is 4096 bytes/);
+    assert.throws(() => appendMemory(cwd, '../escape', 'invalid', root), /scope must be/);
+    assert.throws(() => appendMemory(cwd, 'global', 'sk-example123456789012345', root), /secret/);
+    assert.deepEqual(JSON.parse(loadMemory(cwd, root)), {
+      yash: '- Use short replies.\n- Use numbered questions.', project: '- Use PowerShell for line counts.',
+    });
+  } finally { rmSync(root, { force: true, recursive: true }); }
 });

@@ -12,6 +12,12 @@ export const THEMES = {
   Ocean: { ...SGR, accent: '1;94', tool: '96', ok: '92' },
   Ember: { ...SGR, accent: '1;33', tool: '93', ask: '95', error: '91' },
   Mono: { plain: '0', dim: '2', tool: '4', ok: '1', error: '1;7', ask: '7', accent: '1;4' },
+  Forest: { ...SGR, accent: '1;92', tool: '32', ask: '93', error: '91' },
+  Lavender: { ...SGR, accent: '1;95', tool: '35', ok: '92', ask: '93' },
+  Sunset: { ...SGR, accent: '1;91', tool: '95', ok: '92', ask: '93' },
+  Glacier: { ...SGR, accent: '1;96', tool: '94', ok: '92', error: '91' },
+  Amber: { ...SGR, accent: '1;93', tool: '33', ok: '92', ask: '1;97' },
+  Slate: { ...SGR, accent: '1;97', tool: '34', ok: '92', error: '91', ask: '93' },
 };
 export type Theme = keyof typeof THEMES;
 export const SIDE_WIDTH = 30;
@@ -98,7 +104,7 @@ export function composer(input: string, cols: number, cursor = input.length) {
   return { text: GUTTER + left + right, column: GUTTER.length + cells + 1 };
 }
 
-/** One string per terminal row, each exactly `cols` cells wide once SGR codes are removed. */
+/** One string per terminal row, painted from column 1; wide rows also position the sidebar explicitly. */
 export function frame(v: View, cols: number, rows: number, theme: Theme = 'Classic'): string[] {
   const paint = painter(theme);
   if (cols < MIN_COLS || rows < MIN_ROWS)
@@ -123,11 +129,12 @@ export function frame(v: View, cols: number, rows: number, theme: Theme = 'Class
   }
   for (let i = 0; i < body; i++) {
     const line = chat[i];
-    const main = GUTTER + (line ? paint(line.tone, fit(line.text, mainW)) : ' '.repeat(mainW)) + GUTTER;
-    if (!wide) { out.push(main); continue; }
+    const main = GUTTER + (line ? paint(line.tone, fit(line.text, mainW)) : ' '.repeat(mainW));
+    if (!wide) { out.push(main + GUTTER); continue; }
     const item = v.side[i];
     const side = GUTTER + (item ? paint(item.tone, fit(inline(item.text), SIDE_WIDTH - GUTTER.length * 2)) : ' '.repeat(SIDE_WIDTH - GUTTER.length * 2)) + GUTTER;
-    out.push(main + paint('dim', '│') + side);
+    // Legacy Windows consoles count some combining marks and joiners as cells. Erase stale text and anchor the divider.
+    out.push(`\x1b[2K${main}\x1b[${i + 3};${mainW + GUTTER.length + 1}H${GUTTER}` + paint('dim', '│') + side);
   }
 
   out.push(paint('dim', v.status ? fit(GUTTER + inline(v.status), cols) : '─'.repeat(cols)), paint(v.inputTone ?? 'plain', fit(composer(v.input, cols, v.inputCursor).text, cols)), paint('dim', fit(GUTTER + inline(v.hint), cols)));
