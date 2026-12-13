@@ -19,18 +19,19 @@ npm run typecheck    # tsc --noEmit
 npm run build:windows -- 'C:\path\to\ISCC.exe' 'C:\path\to\node-runtime'
 ```
 
-خروجی `dist/YASH-1.0.0-windows-x64-setup.exe` است؛ کانفیگ شخصی، کلید API و دادهٔ نشست‌ها جزو بسته نیستند. نسخهٔ نصب‌کننده از `package.json` گرفته می‌شود.
+خروجی `dist/YASH-1.2.0-windows-x64-setup.exe` است؛ کانفیگ شخصی، کلید API و دادهٔ نشست‌ها جزو بسته نیستند. نسخهٔ نصب‌کننده از `package.json` گرفته می‌شود.
 
 ## Smoke tests
 
 Run `npm run smoke` from the repo root. It uses a fresh temporary workspace and
 scripted replies (no API key or network). It checks approval denial without a
-TTY, then all five tools, SQLite history, and metrics. Run `npm test` and
-`npm run typecheck` for the full check.
+TTY, then the five workspace tools, SQLite history, and metrics. Run `npm test`
+for coverage of `ask_user` and remembered approvals, and `npm run typecheck`
+for the TypeScript check.
 
 On Windows, run `py scripts/smoke-conpty.py` to automate interactive line mode
 and full-screen chat using ConPTY. Install the optional test-only dependency with
-`py -m pip install pywinpty` if missing. The smoke drives approval prompts, resizes
+`py -m pip install pywinpty` if missing. The smoke selects `1` at each `(1/2/3)` approval prompt, resizes
 chat, checks terminal restoration, and verifies both sessions finish successfully.
 
 ConPTY does not verify how Windows Terminal renders the screen. For an optional

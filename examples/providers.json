@@ -1,0 +1,20 @@
+{
+  "config_version": 2,
+  "providers": {
+    "9router": {
+      "provider_name": "9Router",
+      "api": "openai",
+      "base_url": "http://localhost:20128/v1",
+      "model": "cx/gpt-6.2-sol",
+      "api_key_env": "YASH_API_KEY"
+    },
+    "lmstudio": {
+      "provider_name": "LM Studio",
+      "api": "openai",
+      "base_url": "http://127.0.0.1:1234/v1",
+      "model": "",
+      "api_key_env": "LM_STUDIO_API_KEY"
+    }
+  },
+  "default_provider": "9router"
+}

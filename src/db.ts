@@ -26,6 +26,23 @@ export class Store {
         type TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id, seq));
       CREATE TABLE IF NOT EXISTS session_names(
         session_id TEXT PRIMARY KEY REFERENCES sessions(id), cwd TEXT NOT NULL, name TEXT NOT NULL, UNIQUE(cwd, name));`);
+    // Audit log stays intact for metrics and crash recovery. Session replay reads only context fields.
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='conversation'").get()) {
+        const project = (row: string) => `SELECT ${row}.session_id, ${row}.seq, ${row}.ts, ${row}.type,
+          CASE ${row}.type
+            WHEN 'assistant/message' THEN json_object('content', ${row}.payload -> 'content', 'tool_calls', ${row}.payload -> 'tool_calls')
+            WHEN 'tool/result' THEN json_object('content', ${row}.payload -> 'content', 'call_id', ${row}.payload -> 'call_id', 'name', ${row}.payload -> 'name', 'is_error', ${row}.payload -> 'is_error')
+            ELSE ${row}.payload END`;
+        const types = "('system/message','user/message','assistant/message','tool/call','tool/result')";
+        this.db.exec(`CREATE TABLE conversation(session_id TEXT NOT NULL, seq INTEGER NOT NULL, ts TEXT NOT NULL, type TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(session_id, seq));
+          INSERT INTO conversation ${project('e')} FROM events e WHERE e.type IN ${types};
+          CREATE TRIGGER save_conversation AFTER INSERT ON events WHEN NEW.type IN ${types} BEGIN
+            INSERT INTO conversation ${project('NEW')}; END;`);
+      }
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); this.db.close(); throw e; }
   }
 
   createSession(id: string, model: string, cwd: string): void {
@@ -54,6 +71,11 @@ export class Store {
       SELECT ?, COALESCE(MAX(seq) + 1, 0), ?, ?, ? FROM events WHERE session_id = ? RETURNING seq`)
       .get(sessionId, new Date().toISOString(), type, redact(JSON.stringify(payload, (_, value) => typeof value === 'string' ? redact(value) : value)), sessionId) as { seq: number };
     return row.seq;
+  }
+
+  conversation(sessionId: string): EventRow[] {
+    const rows = this.db.prepare('SELECT * FROM conversation WHERE session_id = ? ORDER BY seq').all(sessionId) as EventRow[];
+    return rows.map((r) => ({ ...r, payload: JSON.parse(r.payload) }));
   }
 
   events(sessionId: string): EventRow[] {

@@ -1,4 +1,6 @@
 // Shared contracts. Types only: Node strips them at load time, so no enums and no parameter properties.
+import type { ReasoningEffort } from './config.ts';
+
 export type ToolCall = { id: string; name: string; arguments: string };
 export type Message =
   | { role: 'system' | 'user'; content: string }
@@ -18,15 +20,16 @@ export type Completion = {
 export type ToolSchema = {
   name: string;
   description: string;
-  parameters: { type: 'object'; properties: Record<string, { type: string; description: string }>; required: string[] };
+  parameters: { type: 'object'; properties: Record<string, { type: string; description: string; items?: { type: 'string' } }>; required: string[] };
 };
 export type ModelInfo = { id: string; context?: number; input?: number; output?: number };
-export type ContextUsage = { estimated: number; budget: number };
+export type ContextUsage = { estimated: number; budget: number; compaction?: 'running' | 'failed' | 'trimmed' };
 export interface Provider {
   model: string;
   api: string; // 'openai' | 'anthropic' | 'scripted'; logged with every request
   listModels?(signal: AbortSignal): Promise<ModelInfo[]>;
-  selectModel?(model: ModelInfo): void;
-  fitContext?(messages: Message[], tools: ToolSchema[], currentTurnStart: number, onUsage?: (usage: ContextUsage) => void): Message[];
+  selectModel?(model: ModelInfo, effort?: ReasoningEffort): void;
+  // Preserve the current user message by reference so the loop can track the active turn after trimming.
+  fitContext?(messages: Message[], tools: ToolSchema[], currentTurnStart: number, onUsage?: (usage: ContextUsage) => void, signal?: AbortSignal): Promise<Message[]>;
   complete(messages: Message[], tools: ToolSchema[], onDelta: (text: string) => void, signal?: AbortSignal): Promise<Completion>;
 }

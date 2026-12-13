@@ -6,12 +6,12 @@ import { parseArgs } from 'node:util';
 import { anthropic } from './anthropic.ts';
 import { isApprovalMode, loadConfig, type Config } from './config.ts';
 import { Store } from './db.ts';
-import { METRIC_LABELS, REASONS, T, showDate, visible } from './text.ts';
-import { recover, runTurn, sessionCommand, startSession } from './loop.ts';
+import { METRIC_LABELS, REASONS, T, choicePrompt, questionLines, showDate, visible } from './text.ts';
+import { recover, reviewApproval, runTurn, sessionCommand, startSession } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
 import { openai } from './openai.ts';
 import { HttpProvider, ScriptedProvider, type Wire } from './provider.ts';
-import type { Approval } from './tools.ts';
+import { approvalKey, detectCliTools, type Approval, type AskUser } from './tools.ts';
 import { runTui } from './tui.ts';
 import { handleChatCommand } from './chat-commands.ts';
 import type { Provider } from './types.ts';
@@ -26,6 +26,7 @@ function fail(message: string): never {
 const OPTIONS = {
   session: { type: 'string' }, db: { type: 'string' }, cwd: { type: 'string' }, script: { type: 'string' }, config: { type: 'string' },
   'max-steps': { type: 'string' }, json: { type: 'boolean', default: false }, yes: { type: 'boolean', default: false },
+  engine: { type: 'string' }, bun: { type: 'boolean', default: false }, node: { type: 'boolean', default: false },
   help: { type: 'boolean', short: 'h', default: false },
 } as const;
 let args;
@@ -35,6 +36,16 @@ try {
   fail(T.usage); // an unknown flag is a usage error, not a stack trace
 }
 const { values: flag, positionals } = args;
+if (flag.engine !== undefined && !['node', 'bun'].includes(flag.engine)) {
+  fail(`error: invalid engine "${visible(flag.engine)}"; expected node | bun.`);
+}
+const isBun = process.versions.bun !== undefined;
+const requestedEngine = flag.bun || flag.engine === 'bun' ? 'bun' : flag.node || flag.engine === 'node' ? 'node' : undefined;
+if (requestedEngine && ((requestedEngine === 'bun' && !isBun) || (requestedEngine === 'node' && isBun))) {
+  const { spawnSync } = await import('node:child_process');
+  const result = spawnSync(requestedEngine, [process.argv[1], ...process.argv.slice(2)], { stdio: 'inherit' });
+  process.exit(result.status ?? 0);
+}
 if (flag.help) {
   process.stdout.write(T.usage + '\n');
   process.exit(0);
@@ -72,7 +83,10 @@ const store = command === 'config' ? null : openStore(); // printing the config 
 
 function makeProvider(allowUnavailable = false): Provider {
   if (flag.script) return new ScriptedProvider(JSON.parse(readFileSync(flag.script, 'utf8')));
-  const unavailable = !config.base_url || !config.model ? T.noConfig : !process.env.YASH_API_KEY ? T.noKey : undefined;
+  const id = config.default_provider;
+  const env = id ? config.providers![id].api_key_env : 'YASH_API_KEY';
+  const key = process.env[env] || (id === 'lmstudio' ? 'lm-studio' : '');
+  const unavailable = !config.base_url || (!config.model && !allowUnavailable) ? T.noConfig : env && !key ? T.noKey.replace('YASH_API_KEY', env) : undefined;
   if (unavailable) {
     if (!allowUnavailable) fail(unavailable);
     return {
@@ -80,7 +94,7 @@ function makeProvider(allowUnavailable = false): Provider {
       async complete() { throw new Error(unavailable); },
     };
   }
-  return new HttpProvider(WIRES[config.api], config, process.env.YASH_API_KEY!);
+  return new HttpProvider(WIRES[config.api], config, key);
 }
 
 function summary(type: string, p: any): string {
@@ -119,6 +133,7 @@ if (!store) {
 } else {
   let provider: Provider | undefined = command === 'run' ? makeProvider() : undefined;
   const getProvider = () => provider ??= makeProvider();
+  const cliTools = detectCliTools();
   let sessionId = flag.session;
   const sessionCwd = cwd;
   if (sessionId) {
@@ -139,24 +154,41 @@ if (!store) {
   const interrupt = () => { if (busy) controller.abort(); else process.exit(130); };
   process.on('SIGINT', interrupt);
 
-  // In ask mode, no keyboard means no approval.
-  const approve = async (tool: string, args: Record<string, unknown>): Promise<Approval> => {
-    if (!process.stdin.isTTY) return 'unavailable';
+  const grants = new Set<string>();
+  const choose = async (message: string, count: number, signal: AbortSignal, approval = false) => {
+    if (!process.stdin.isTTY || signal.aborted) return;
     rl ??= createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
+    const menu = new AbortController();
+    const reader = rl;
+    const close = () => menu.abort();
+    reader.once('close', close);
     try {
-      const answer = await rl.question(T.approve(tool, visible(JSON.stringify(args, null, 2))), { signal: controller.signal });
-      return answer.trim().toLowerCase() === 'y' ? 'allowed' : 'rejected';
+      const answer = (await reader.question(message, { signal: AbortSignal.any([signal, menu.signal]) })).trim().toLowerCase();
+      if (approval && (answer === 'y' || answer === 'n')) return answer === 'y' ? 1 : 3;
+      if (/^[1-9]$/.test(answer) && Number(answer) <= count) return Number(answer);
     } catch (e) {
-      if (controller.signal.aborted) return 'rejected';
-      throw e;
-    }
+      if (!signal.aborted && !menu.signal.aborted) throw e;
+    } finally { reader.off('close', close); }
+  };
+  const askUser: AskUser = (question, options) => choose(`\n${questionLines(question, options).join('\n')}\n${choicePrompt(options.length)}`, options.length, controller.signal);
+  const approve = async (tool: string, args: Record<string, unknown>, input: string): Promise<Approval> => {
+    if (!process.stdin.isTTY) return 'unavailable';
+    const signal = controller.signal;
+    const key = approvalKey(tool, args);
+    if (signal.aborted) return 'rejected';
+    if (grants.has(key)) return 'allowed';
+    const review = config.approval === 'smart' ? await reviewApproval(getProvider(), input, tool, args, signal) : undefined;
+    const choice = await choose(T.approve(tool, visible(JSON.stringify(args, null, 2)), review), 3, signal, true);
+    if (signal.aborted) return 'rejected';
+    if (choice === 2) grants.add(key);
+    return choice === 1 || choice === 2 ? 'allowed' : 'rejected';
   };
 
   const turn = async (input: string) => {
     controller = new AbortController();
     busy = true;
     const result = await runTurn({
-      store, provider: getProvider(), sessionId: sessionId!, cwd: sessionCwd, approve, config, runtimePaths: { configPath, dbPath }, signal: controller.signal,
+      store, provider: getProvider(), sessionId: sessionId!, cwd: sessionCwd, askUser, approve: (tool, args) => approve(tool, args, input), config, cliTools, runtimePaths: { configPath, dbPath }, signal: controller.signal,
       // ponytail: escaped per piece; an escape split across two pieces still prints as text, never as a control
       onDelta: flag.json ? undefined : (t) => process.stdout.write(visible(t)),
       onEvent: flag.json ? undefined : (type, p) => {
@@ -179,7 +211,7 @@ if (!store) {
     process.exitCode = result.reason === 'done' ? 0 : 2;
   } else if (process.stdin.isTTY && process.stdout.isTTY && !flag.json) {
     process.off('SIGINT', interrupt); // raw mode delivers Ctrl+C as a key; the full-screen chat handles it
-    await runTui(process.stdin, process.stdout, { store, provider: provider ??= makeProvider(true), sessionId: sessionId!, cwd: sessionCwd, config, runtimePaths: { configPath, dbPath } });
+    await runTui(process.stdin, process.stdout, { store, provider: provider ??= makeProvider(true), sessionId: sessionId!, cwd: sessionCwd, config, cliTools, runtimePaths: { configPath, dbPath } });
   } else {
     process.stderr.write(banner);
     rl = createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
@@ -191,7 +223,7 @@ if (!store) {
         : (await lines!.next()).value ?? '/exit').trim();
       if (line === '/exit') break;
       const escaped = line.startsWith('//');
-      if (line === '/model' || line === '/commands') {
+      if (line === '/model' || line === '/themes' || line === '/commands') {
         process.stderr.write(`${line} is available in the full-screen chat only.\n`);
         continue;
       }
@@ -206,9 +238,9 @@ if (!store) {
       }
       const local = sessionCommand(line, store, cwd, sessionId, config.model ?? '');
       if (local) {
-        if (local.next) sessionId = local.next;
+        if (local.next) { grants.clear(); sessionId = local.next; }
         process.stderr.write(local.message + '\n');
-        if (local.loaded && !flag.json) for (const { type, payload } of store.events(sessionId)) {
+        if (local.loaded && !flag.json) for (const { type, payload } of store.conversation(sessionId)) {
           if (type === 'user/message' && !payload.synthetic) process.stdout.write(T.prompt + visible(payload.content) + '\n');
           if (type === 'assistant/message' && payload.content) process.stdout.write(visible(payload.content) + '\n');
         }
@@ -216,7 +248,7 @@ if (!store) {
       }
       if (/^\/approve(?:\s|$)/.test(line)) {
         const mode = line.slice('/approve'.length).trim();
-        if (isApprovalMode(mode) && process.stdin.isTTY) config = { ...config, approval: mode };
+        if (isApprovalMode(mode) && process.stdin.isTTY) { grants.clear(); config = { ...config, approval: mode }; }
         const message = !mode ? T.approvalMode(config.approval) + '\n' + T.approvalUsage
           : !isApprovalMode(mode) ? T.approvalUsage
           : process.stdin.isTTY ? T.approvalMode(config.approval) : T.approvalNeedsTty;

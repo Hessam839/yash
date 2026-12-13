@@ -29,11 +29,14 @@ test('screen: every row is exactly the terminal width, at every size and layout'
     for (const l of lines) assert.equal(width(plain(l)), cols, `${cols}x${rows}: "${plain(l)}"`);
   }
   const wide = frame(VIEW, 120, 30).map(plain);
-  assert.ok(wide.slice(1, -3).every((l) => l[120 - SIDE_WIDTH - 1] === '│'), 'the divider stays in one column');
+  const sideColumn = 120 - SIDE_WIDTH - 1;
+  assert.ok(wide.slice(2, -3).every((l) => l[sideColumn] === '│'), 'the divider stays in one column');
   assert.match(wide[0], /^  YASH  scripted/);
-  assert.match(wide[1], /^  you> hello.*│  turns: 1/);
+  assert.equal(wide[1], '─'.repeat(sideColumn) + '┬' + '─'.repeat(SIDE_WIDTH));
+  assert.match(wide[2], /^  you> hello.*│  turns: 1/);
   const narrow = frame(VIEW, 60, 15).map(plain);
   assert.match(narrow[1], /^  turns: 1 · tool errors: 1/); // the side panel collapses into one row
+  assert.equal(narrow[2], '─'.repeat(60));
   assert.match(frame(VIEW, 30, 8).map(plain)[0], /^terminal too small/);
 });
 
@@ -58,12 +61,12 @@ test('screen: newest chat lines stay at the bottom; text is wrapped, cut and mad
 
 test('screen: a fixed top row shows older chat lines; it is clamped to the chat', () => {
   const v = { ...VIEW, chat: Array.from({ length: 50 }, (_, i) => ({ text: `line ${i}`, tone: 'plain' as const })) };
-  assert.equal(bodyRows(80, 24), 20);
+  assert.equal(bodyRows(80, 24), 19);
   assert.equal(chatRows(v.chat, 80), 50);
   const mid = frame({ ...v, top: 20 }, 80, 24).map(plain);
-  assert.match(mid[1], /  line 20 /);
-  assert.match(mid.at(-4)!, /  line 39 /);
-  assert.match(frame({ ...v, top: -5 }, 80, 24).map(plain)[1], /  line 0 /);
+  assert.match(mid[2], /  line 20 /);
+  assert.match(mid.at(-4)!, /  line 38 /);
+  assert.match(frame({ ...v, top: -5 }, 80, 24).map(plain)[2], /  line 0 /);
   assert.match(frame({ ...v, top: 999 }, 80, 24).map(plain).at(-4)!, /  line 49 /);
 });
 
@@ -142,7 +145,7 @@ test('tui: loaded and live transcripts group turns, streamed replies and tools',
   const group = /you> first.*assistant> one.*────────────────────────.*you> second.*> tool list_dir.*assistant> two/s;
   assert.match(last(), group);
   assert.equal(last().match(/assistant>/g)?.length, 2);
-  assert.equal(last().match(/─{24}(?!─)/g)?.length, 2); // one turn divider and one composer border
+  assert.equal(last().match(/─{24}(?!─)/g)?.length, 4); // header (split at sidebar), turn, and composer
   t.keys('/new\r/load first\r');
   await until(() => last().includes('Loaded session:'), 'session loaded');
   assert.match(last(), group);
@@ -161,8 +164,9 @@ test('tui: a turn streams into the chat, the side panel counts it, and the termi
   await until(() => plain(t.output.data).includes('[done | 2 steps]'), 'turn end');
   await until(() => plain(t.output.data).includes('input tokens: 50'), 'side panel update');
   assert.match(plain(t.output.data), /Context: no estimate/);
+  assert.match(plain(t.output.data), /model requests: 2 /);
   const screen = plain(t.output.data);
-  for (const part of ['scripted  ·  Example Gateway  ·', 'you> list files', '> tool list_dir', 'ok (', 'Two files.', 'STATUS: DONE', 'tool calls: 1', '\x1b[?2026h'].map(plain))
+  for (const part of ['Example Gateway  ·  scripted  ·  Effort: default', 'you> list files', '> tool list_dir', 'ok (', 'Two files.', 'STATUS: DONE', 'tool calls: 1', '\x1b[?2026h'].map(plain))
     assert.ok(screen.includes(part) || t.output.data.includes(part), part);
   t.keys('/exit\r');
   await done;
@@ -171,28 +175,146 @@ test('tui: a turn streams into the chat, the side panel counts it, and the termi
   assert.equal(t.input.listenerCount('data') + t.output.listenerCount('resize'), 0);
 });
 
-test('tui: approval is asked in the chat; "n" or any other key refuses (fail-closed), "y" allows', async () => {
+test('tui: approval accepts direct y/n answers, not unrelated keys or draft text', async () => {
   const write = (name: string): ScriptStep => ({ tool_calls: [{ name: 'write_file', arguments: { path: name, content: 'x' } }] });
   const s = session([write('no.txt'), { content: 'STATUS: BLOCKED refused' }, write('yes.txt'), { content: 'STATUS: DONE' }]);
   const t = terminal();
   const done = runTui(t.input, t.output, s.opts);
   t.keys('first\r');
   await until(() => plain(t.output.data).includes('? allow write_file'), 'approval question');
-  await until(() => plain(t.output.data).includes('[y/N] '), 'approval prompt');
+  await until(() => plain(t.output.data).includes('(1/2/3)'), 'approval prompt');
+  assert.doesNotMatch(plain(t.output.data), /Ctrl\+R/);
   t.keys('q');
+  t.keys('yes');
+  t.keys('n');
   await until(() => plain(t.output.data).includes('[blocked: refused | 2 steps]'), 'first turn end');
   assert.equal(existsSync(join(s.cwd, 'no.txt')), false);
   assert.match(plain(t.output.data), /approval rejected/);
-  // every frame repaints the whole chat, so count only output drawn after the second prompt; '[y/N] ' is the
+  // every frame repaints the whole chat, so count only output drawn after the second prompt; '(1/2/3)' is the
   // input line, which shows only while an approval waits (counting questions raced with repaints of the first)
   const mark = t.output.data.length;
   t.keys('second\r');
-  await until(() => plain(t.output.data.slice(mark)).includes('[y/N] '), 'second approval');
+  await until(() => plain(t.output.data.slice(mark)).includes('(1/2/3)'), 'second approval');
   t.keys('y');
   await until(() => plain(t.output.data).includes('[done | 2 steps]'), 'second turn end');
   assert.equal(readFileSync(join(s.cwd, 'yes.txt'), 'utf8'), 'x');
   t.keys('\x04'); // Ctrl+D quits when idle
   await done;
+});
+
+test('tui: numbered agent question and exact-call remembered approval', async () => {
+  const write = (content: string) => ({ tool_calls: [{ name: 'write_file', arguments: { path: 'choice.txt', content } }] });
+  const s = session([
+    { tool_calls: [{ name: 'ask_user', arguments: { question: 'Which test suite?', options: ['Unit', 'Integration'] } }] },
+    write('selected'), { content: 'STATUS: DONE' },
+    write('selected'), { content: 'STATUS: DONE' },
+    write('different'), { content: 'STATUS: DONE' },
+  ]);
+  const t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const prompt = (keys: string) => until(() => last().includes(keys), keys);
+  try {
+    t.keys('go\r');
+    await prompt('(1/2)');
+    assert.match(last(), /Which test suite\?/);
+    assert.match(last(), /2\. Integration/);
+    t.keys('2');
+    await prompt('(1/2/3)');
+    assert.equal(existsSync(join(s.cwd, 'choice.txt')), false);
+    t.keys('2');
+    await prompt('[done | 3 steps]');
+    t.keys('repeat\r');
+    await prompt('[done | 2 steps]');
+    t.keys('change\r');
+    await prompt('(1/2/3)');
+    t.keys('3');
+    await until(() => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/end').length === 3, 'third turn done');
+    const results = s.store.events(s.opts.sessionId).filter((e) => e.type === 'tool/result');
+    assert.deepEqual(JSON.parse(results[0].payload.content), { choice: 2, option: 'Integration' });
+    assert.deepEqual(results.slice(1).map((e) => e.payload.meta.approval), ['allowed', 'allowed', 'rejected']);
+    assert.equal(readFileSync(join(s.cwd, 'choice.txt'), 'utf8'), 'selected');
+  } finally {
+    await until(() => { t.keys('\x03'); return t.input.listenerCount('data') === 0; }, 'terminal closed');
+    await done;
+    s.store.close();
+  }
+});
+
+test('tui: queued prompts wait for separate confirmation in FIFO order', async () => {
+  const s = session([{ tool_calls: [{ name: 'write_file', arguments: { path: 'no.txt', content: 'x' } }] },
+    ...Array.from({ length: 4 }, () => ({ content: 'STATUS: DONE' }))]);
+  const t = terminal();
+  const complete = s.opts.provider.complete.bind(s.opts.provider);
+  const { promise, resolve } = Promise.withResolvers<void>();
+  s.opts.provider.complete = async (...args) => { await promise; return complete(...args); };
+  const done = runTui(t.input, t.output, s.opts);
+  const rawFrame = () => t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'));
+  const last = () => plain(rawFrame());
+  const sent = () => s.store.events(s.opts.sessionId).filter(e => e.type === 'user/message').map(e => e.payload.content);
+  try {
+    t.keys('first\rone');
+    await until(() => last().includes('working...') && last().includes('you> one'), 'working with draft');
+    assert.match(rawFrame(), /\x1b\[28;1H[^\n]*?working\.\.\.[^\n]*?\x1b\[29;1H[^\n]*?you> one/);
+    t.keys('\ntwo\x1b[13;5uthree\x07');
+    await until(() => last().includes('3 queued'), 'legacy and enhanced queue keys');
+    resolve();
+    await until(() => last().includes('(1/2/3)'), 'approval after queueing');
+    t.keys('n');
+    await until(() => last().includes('Ctrl+Y load next'), 'waiting for queue confirmation');
+    assert.deepEqual(sent(), ['first']);
+    t.keys('\x19\r');
+    await until(() => last().includes('you> one'), 'first queued prompt preview');
+    assert.deepEqual(sent(), ['first']);
+    t.keys('\r');
+    await until(() => s.store.events(s.opts.sessionId).filter(e => e.type === 'turn/end').length === 2, 'second queued prompt still waiting');
+    t.keys('\x1b[121;5u');
+    await until(() => last().includes('you> two'), 'second queued prompt preview');
+    assert.deepEqual(sent(), ['first', 'one']);
+    t.keys('\r');
+    await until(() => s.store.events(s.opts.sessionId).filter(e => e.type === 'turn/end').length === 3, 'all confirmed turns finished');
+    assert.deepEqual(sent(), ['first', 'one', 'two']);
+    t.keys('\x19');
+    await until(() => last().includes('you> three'), 'fallback queued prompt preview');
+    t.keys('\r');
+    await until(() => s.store.events(s.opts.sessionId).filter(e => e.type === 'turn/end').length === 4, 'fallback turn finished');
+    assert.deepEqual(sent(), ['first', 'one', 'two', 'three']);
+    assert.equal(existsSync(join(s.cwd, 'no.txt')), false);
+  } finally {
+    resolve();
+    await until(() => { t.keys('\x03'); return t.input.listenerCount('data') === 0; }, 'terminal closed');
+    await done;
+    s.store.close();
+  }
+});
+
+test('tui: smart recommendations never execute tools or override user approval', async () => {
+  const write = (path: string) => ({ name: 'write_file', arguments: { path, content: 'x' } });
+  const s = session([{ tool_calls: [write('no.txt'), write('yes.txt'), write('maybe.txt')] },
+    { content: 'APPROVE: matches request' }, { content: 'DENY: could overwrite' },
+    { tool_calls: [write('reviewer.txt')] }, { content: 'STATUS: DONE' }]);
+  const t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const prompted = (text: string) => until(() => last().includes(text) && last().includes('(1/2/3)'), text);
+  try {
+    t.keys('/approve smart\rwrite test files\r');
+    await prompted('AI recommendation (advisory): APPROVE: matches request');
+    assert.equal(existsSync(join(s.cwd, 'no.txt')), false);
+    t.keys('n');
+    await prompted('AI recommendation (advisory): DENY: could overwrite');
+    assert.equal(existsSync(join(s.cwd, 'yes.txt')), false);
+    t.keys('y');
+    await prompted('AI recommendation unavailable. Decide manually.');
+    t.keys('n');
+    await until(() => last().includes('[done | 2 steps]'), 'turn end');
+    assert.equal(readFileSync(join(s.cwd, 'yes.txt'), 'utf8'), 'x');
+    for (const path of ['no.txt', 'maybe.txt', 'reviewer.txt']) assert.equal(existsSync(join(s.cwd, path)), false);
+  } finally {
+    await until(() => { t.keys('\x03'); return t.input.listenerCount('data') === 0; }, 'terminal closed');
+    await done;
+    s.store.close();
+  }
 });
 
 test('tui: /approve changes the policy for subsequent turns without reaching the model', async () => {
@@ -224,7 +346,7 @@ test('tui: Ctrl+C cancels a waiting turn and refuses its tool; Ctrl+C when idle 
   const t = terminal();
   const done = runTui(t.input, t.output, s.opts);
   t.keys('go\r');
-  await until(() => plain(t.output.data).includes('[y/N] '), 'approval prompt');
+  await until(() => plain(t.output.data).includes('(1/2/3)'), 'approval prompt');
   t.keys('\x03');
   await until(() => plain(t.output.data).includes('[cancelled'), 'cancelled turn');
   const events = s.store.events(s.opts.sessionId);
@@ -234,12 +356,12 @@ test('tui: Ctrl+C cancels a waiting turn and refuses its tool; Ctrl+C when idle 
   await done;
 });
 
-test('tui: a long reply can be scrolled with PgUp/PgDn, arrows (= mouse wheel) and Home/End', async () => {
+test('tui: arrows recall prompts while PgUp/PgDn review chat without changing the draft', async () => {
   const long = Array.from({ length: 80 }, (_, i) => `row ${i}`).join('\n');
   const s = session([{ content: long + '\nSTATUS: DONE' }]);
-  const t = terminal(100, 30); // 26 chat rows; the chat is 83 rows: prompt, 80 reply rows, STATUS, turn end
+  const t = terminal(100, 31); // 26 chat rows; the chat is 83 rows: prompt, 80 reply rows, STATUS, turn end
   const done = runTui(t.input, t.output, s.opts);
-  assert.match(t.output.data, /\x1b\[\?1007h/); // alternate scroll: the terminal sends the wheel as arrow keys, text selection keeps working
+  assert.match(t.output.data, /\x1b\[\?1007l/); // wheel must not send prompt-history keys
   t.keys('long\r');
   await until(() => plain(t.output.data).includes('[done | 1 steps]'), 'turn end');
   const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
@@ -247,36 +369,44 @@ test('tui: a long reply can be scrolled with PgUp/PgDn, arrows (= mouse wheel) a
     t.keys(keys);
     await until(() => top.test(last()) && bottom.test(last()), what);
   };
-  await step('\x1b[5~', 'page up (25 rows)', /  row 31 /, /  row 56 /);
-  assert.match(last(), /25 lines below/);
-  await step('\x1b[A\x1b[A', 'two arrows in one chunk (3 rows each, one wheel notch)', /  row 25 /, /  row 50 /);
-  await step('\x1b[H', 'Home', /  you> long /, /  row 24 /);
-  await step('\x1b[B\x1b[B\x1b[B', 'three arrows down', /  row 8 /, /  row 33 /);
-  await step('\x1b[6~', 'page down', /  row 33 /, /  row 58 /);
-  await step('\x1b[F', 'End', /  row 56 /, /  \[done \| 1 steps\]/);
-  assert.doesNotMatch(last(), /lines below/);
-  t.keys('/exit\r');
-  await done;
-  assert.ok(t.output.data.endsWith('\x1b[?1007l\x1b[?25h\x1b[?1049l'), 'scroll mode switched off on exit');
+  try {
+    await step('drft\x1b[D\x1b[D\x1b[5~', 'page up (25 rows)', /  row 31 /, /  row 56 /);
+    assert.match(last(), /25 lines below/);
+    assert.match(last(), /you> drft /);
+    await step('\x1b[A\x1bOA', 'recall oldest prompt without scrolling', /  row 31 /, /you> long /);
+    await step('\x1b[6~', 'page down while recalling', /  \[done \| 1 steps\]/, /you> long /);
+    assert.doesNotMatch(last(), /lines below/);
+    await step('\x1bOBa', 'restore draft and caret', /  row 56 /, /you> draft /);
+    t.keys('\x7f'.repeat(3) + '\x1b[3~'.repeat(2));
+    t.keys('/new\r\x1b[A');
+    await until(() => !last().includes('you> long') && !last().includes('row 56'), 'new session has no previous prompts');
+    t.keys(`/load ${s.opts.sessionId}\r\x1b[A`);
+    await step('\x1b[5~', 'loaded session recalls saved prompt', /  row 32 /, /you> long /);
+  } finally {
+    t.keys('\x03');
+    await done;
+    s.store.close();
+  }
+  assert.ok(t.output.data.endsWith('\x1b[?1007l\x1b[?25h\x1b[?1049l'), 'terminal restored');
 });
 
 test('tui: while scrolled up, new output does not move the view, and scroll keys never answer an approval', async () => {
   const s = session([{ content: Array.from({ length: 60 }, (_, i) => `a${i}`).join('\n') + '\nSTATUS: DONE' },
     { tool_calls: [{ name: 'write_file', arguments: { path: 'x.txt', content: 'x' } }] }, { content: 'second\nSTATUS: DONE' }]);
-  const t = terminal(100, 30);
+  const t = terminal(100, 31);
   const done = runTui(t.input, t.output, s.opts);
   const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
   t.keys('one\r');
   await until(() => plain(t.output.data).includes('[done | 1 steps]'), 'first turn');
   t.keys('go\r');
-  await until(() => last().includes('[y/N] '), 'approval waits');
+  await until(() => last().includes('(1/2/3)'), 'approval waits');
   t.keys('\x1b[5~');
   await until(() => /  a19 /.test(last()) && /  a44 /.test(last()), 'scrolled into the first reply');
   assert.equal(existsSync(join(s.cwd, 'x.txt')), false);
-  assert.match(last(), /\[y\/N\] /); // PgUp was a scroll, not a "no"
+  assert.ok(last().includes('(1/2/3)')); // PgUp was a scroll, not a "no"
   t.keys('y');
   await until(() => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/end').length === 2, 'second turn');
-  await until(() => !last().includes('[y/N] '), 'repaint after the turn');
+  await until(() => !last().includes('(1/2/3)'), 'repaint after the turn');
   assert.match(last(), /  a19 /);
   assert.match(last(), /  a44 /);
   assert.doesNotMatch(last(), /  assistant> second /);
@@ -299,6 +429,21 @@ test('tui: a resize redraws at the new size and a too-small terminal gets a mess
 });
 
 
+test('tui: /themes selects Ocean and Esc keeps selection', async () => {
+  const s = session([]), t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  const last = () => t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'));
+  try {
+    t.keys('/themes\r');
+    await until(() => ['Classic','Ocean','Ember','Mono'].every(name => last().includes(name)), 'four themes');
+    t.keys('\x1b[B\r');
+    await until(() => last().includes('\x1b[1;94m  YASH') && !last().includes('Themes |'), 'Ocean applied');
+    t.keys('/themes\r\x1b[B\x1b');
+    t.keys('/themes\r');
+    await until(() => plain(last()).includes('> * Ocean'), 'Esc kept Ocean');
+  } finally { t.keys('\x1b/exit\r'); await done; s.store.close(); }
+});
+
 test('tui: Tab inserts highlighted commands; Enter runs them and parameter commands leave a draft', async (ctx) => {
   ctx.mock.method(process, 'exit', () => undefined);
   const s = session([{ content: 'provider was called\nSTATUS: DONE' }]);
@@ -318,6 +463,8 @@ test('tui: Tab inserts highlighted commands; Enter runs them and parameter comma
     assert.equal(calls(), 0, 'Tab must not dispatch the command');
     assert.equal(s.store.events(s.opts.sessionId).filter((e) => e.type === 'user/message').length, 0);
     t.keys(String.fromCharCode(13));
+    await until(() => last().includes('Providers |') && last().includes('LM Studio'), 'provider picker');
+    t.keys('\r');
     await until(() => last().includes('Model discovery unavailable'), 'Enter dispatches inserted model command');
     assert.equal(calls(), 0, 'local command must not reach provider');
     t.keys('/commands' + String.fromCharCode(13));
@@ -352,10 +499,10 @@ test('tui: Tab is ignored while approval is pending and on a too-small terminal'
   const events = () => s.store.events(s.opts.sessionId);
   try {
     t.keys('go' + String.fromCharCode(13));
-    await until(() => last().includes('[y/N] '), 'approval waits');
+    await until(() => last().includes('(1/2/3)'), 'approval waits');
     t.keys('\t');
     await new Promise((r) => setTimeout(r, 30));
-    assert.match(last(), /\[y\/N\] /, 'Tab must leave the approval pending');
+    assert.ok(last().includes('(1/2/3)'), 'Tab must leave the approval pending');
     assert.equal(events().filter((e) => e.type === 'tool/result').length, 0, 'Tab must not answer approval');
     assert.equal(events().filter((e) => e.type === 'user/message').length, 1);
     t.keys('n');
@@ -384,7 +531,7 @@ test('tui: Tab is ignored while approval is pending and on a too-small terminal'
 
 test('tui: discovers startup model budget and switches models without deleting history', async () => {
   const s = session([]);
-  const requests: { model: string; max_completion_tokens: number; messages: { content: string }[]; tools: unknown[] }[] = [];
+  const requests: { model: string; reasoning_effort?: string; max_completion_tokens: number; messages: { content: string }[]; tools: unknown[] }[] = [];
   const catalog: string[] = [];
   const server = createServer(async (req, res) => {
     if (req.method === 'GET') {
@@ -396,8 +543,11 @@ test('tui: discovers startup model budget and switches models without deleting h
     }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
-    requests.push(JSON.parse(Buffer.concat(chunks).toString()));
-    res.end('data: {"choices":[{"delta":{"content":"STATUS: DONE"},"finish_reason":"stop"}]}\n\n');
+    const request = JSON.parse(Buffer.concat(chunks).toString());
+    const summarizing = request.messages[0].content.startsWith('Summarize earlier session conversation');
+    if (!summarizing) requests.push(request);
+    const content = summarizing ? 'Earlier task completed.' : 'STATUS: DONE';
+    res.end(`data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'stop' }] })}\n\n`);
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const config = { ...DEFAULTS, model: 'big',
@@ -422,7 +572,7 @@ test('tui: discovers startup model budget and switches models without deleting h
     await until(() => last().includes('Commands |'), 'slash opens commands');
     assert.match(last(), /> \/model  Choose model/);
     assert.match(last(), /\/exit  Quit chat/);
-    assert.match(last(), /Enter send \| \/commands/);
+    assert.match(last(), /↑\/↓ prompts \| PgUp\/PgDn chat/);
     await until(() => catalog.length === 2, 'background catalog loaded');
     t.keys('\x1b');
     await until(() => !last().includes('Commands |'), 'Esc closes commands');
@@ -434,31 +584,50 @@ test('tui: discovers startup model budget and switches models without deleting h
     t.keys('\x1b[B');
     await until(() => /> \/exit/.test(last()), 'down selects exit');
     t.keys('\x1b[A\r');
+    await until(() => last().includes('Providers |') && last().includes('LM Studio'), 'provider picker');
+    t.keys('\r');
     await until(() => plain(t.output.data).includes('Model 1 of 3'), 'model picker');
     assert.deepEqual(catalog, ['/v1/models', '/v1/models?after=big']);
     t.keys('\x1b[F\r');
     await until(() => plain(t.output.data).includes('Set model_context_windows in config.'), 'unknown limit warning');
     assert.equal(provider.model, 'big');
     t.keys('\x1b[A\r');
+    await until(() => last().includes('Effort |'), 'effort picker');
+    assert.equal(provider.model, 'big');
+    assert.equal(requests[0].reasoning_effort, undefined);
+    t.keys('\x1b[F\r');
     await until(() => last().includes('Context: no estimate'), 'model switch clears gauge');
     t.output.columns = MIN_COLS;
     t.output.emit('resize');
     t.keys('short\r');
     await until(() => endCount() === 2, 'small model turn');
     assert.equal(requests[1].model, 'small');
+    assert.equal(requests[1].reasoning_effort, 'high');
+    await until(() => /YASH  openai · small · Effort: high/.test(last()), 'narrow header after model switch');
     assert.equal(s.store.events(s.opts.sessionId).findLast((e) => e.type === 'turn/start')!.payload.config.model, 'small');
     assert.equal(requests[1].max_completion_tokens, 256);
-    assert.deepEqual(requests[1].messages.slice(1).map((m) => m.content), ['short']);
+    assert.match(requests[1].messages[1].content, /Earlier task completed\.$/);
+    assert.equal(requests[1].messages.at(-1)!.content, 'short');
+    assert.ok(s.store.events(s.opts.sessionId).some((e) => e.type === 'assistant/message' && e.payload.content === 'STATUS: DONE'));
     await until(() => last().includes(usage(1, 4096 - 256)), 'fitted request gauge in narrow layout');
     t.keys('x'.repeat(4096) + '\r');
     await until(() => last().includes('Context [##########] >100%'), 'oversized current turn gauge');
     assert.equal(requests.length, 2);
     t.keys('/model\r');
+    await until(() => last().includes('Providers |') && last().includes('LM Studio'), 'provider picker');
+    t.keys('\r');
     await until(() => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'))).includes('Model 2 of 3'), 'picker reopened');
     assert.deepEqual(catalog, ['/v1/models', '/v1/models?after=big']);
-    t.keys('\x1b[A\rmore\r');
+    t.keys('\x1b[A\r');
+    await until(() => last().includes('> Provider default'), 'other model starts at provider default');
+    t.keys('\x1b');
+    assert.equal(provider.model, 'small');
+    t.keys('/model\r\r');
+    await until(() => last().includes('Model 2 of 3'), 'model picker after cancel');
+    t.keys('\x1b[A\r\rmore\r');
     await until(() => endCount() === 4, 'big model turn');
     assert.equal(requests[2].model, 'big');
+    assert.equal(requests[2].reasoning_effort, undefined);
     assert.equal(requests[2].max_completion_tokens, DEFAULTS.max_tokens);
     assert.equal(requests[2].messages[1].content, old);
   } finally {

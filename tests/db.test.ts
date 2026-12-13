@@ -2,6 +2,19 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../src/db.ts';
 
+test('db: saved conversation excludes telemetry retained by metrics', () => {
+  const store = new Store(':memory:');
+  try {
+    store.createSession('a', 'm', '/w');
+    store.append('a', 'turn/start', {});
+    store.append('a', 'assistant/message', { content: 'hello', tool_calls: [], usage: { prompt_tokens: 7 } });
+    assert.deepEqual(store.conversation('a').map(e => e.payload), [{ content: 'hello', tool_calls: [] }]);
+    assert.equal(Reflect.get(sessionMetrics(store, 'a'), 'prompt_tokens'), 7);
+  } finally { store.close(); }
+});
+
+import { sessionMetrics } from '../src/metrics.ts';
+
 test('db: secrets after a newline and AWS keys are redacted', () => {
   const store = new Store(':memory:');
   try {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.0
+
+- Add `ask_user` for questions with 2–9 numbered choices in full-screen and line modes. Without a terminal, it returns an error instead of choosing.
+- Replace tool approval prompt with `1` Allow once, `2` Always allow exact call for this session, and `3` Deny. No Ctrl+R step; `y` and `n` remain shortcuts.
+- Add named provider profiles, LM Studio discovery, and provider, model, and reasoning-effort selection in full-screen chat.
+- Add a prompt queue and read-only user and workspace memory. Improve context fitting and show progress during longer turns.
+- Add Node and Bun launch options. Windows installer manages its own user PATH entry.
+
 ## 1.0.2
 
 - Derive tool argument types from their schemas while preserving runtime validation, additional-property behavior, and approval flow.

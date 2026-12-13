@@ -8,7 +8,7 @@ YASH یک هارنس تک‌عامل خط فرمان است: حلقهٔ «مدل
 
 نسخهٔ منتشرشده در [GitHub Releases](https://github.com/Hessam839/yash/releases) برابر **1.0.0** است. برای Windows 10 یا جدیدتر (x64)، `YASH-1.0.0-windows-x64-setup.exe` را از آنجا بگیرید. نصب‌کننده امضای دیجیتال ندارد، برای کاربر جاری نصب می‌شود و Node.js v26.7.0 را همراه دارد.
 
-کد این مخزن برای ساخت محلی **1.0.1** تنظیم شده است؛ این شماره به معنی انتشار یا وجود بستهٔ دانلودی 1.0.1 نیست. مسیر پیش‌فرض `%LOCALAPPDATA%\Programs\YASH` است. حذف از بخش Apps ویندوز انجام می‌شود.
+نسخهٔ فعلی کد منبع **1.2.0** است. برای ساخت نصب‌کنندهٔ محلی این نسخه، [راهنمای توسعه](docs/development.md) را ببینید. نسخهٔ کد منبع به معنی انتشار بستهٔ دانلودی نیست. مسیر پیش‌فرض `%LOCALAPPDATA%\Programs\YASH` است. حذف از بخش Apps ویندوز انجام می‌شود.
 
 برای کد منبع، [Node.js v26.7.0](https://nodejs.org/) را نصب و اجرا کنید:
 
@@ -21,7 +21,7 @@ npm link
 
 ## وضعیت و قابلیت‌ها
 
-فرمان‌های گفتگو: `/help`، `/help <command>` و `/help config` برای راهنما و تنظیمات مؤثر؛ `/status` برای وضعیت workspace و نشست؛ `/log [session-id]` برای خلاصهٔ آخرین نوبت؛ `/name <name>`، `/save`، `/sessions`، `/load <id-or-name>` و `/new` برای مدیریت نشست؛ و `/approve [ask|allow|disable]` برای حالت تأیید. این فرمان‌ها محلی‌اند و به مدل فرستاده نمی‌شوند. `/model` و `/commands` فقط در گفتگوی تمام‌صفحه (TUI) در دسترس‌اند؛ `/exit` گفتگو را می‌بندد.
+فرمان‌های گفتگو: `/help`، `/help <command>` و `/help config` برای راهنما و تنظیمات مؤثر؛ `/status` برای وضعیت workspace و نشست؛ `/log [session-id]` برای خلاصهٔ آخرین نوبت؛ `/name <name>`، `/save`، `/sessions`، `/load <id-or-name>` و `/new` برای مدیریت نشست؛ و `/approve [ask|smart|allow|disable]` برای حالت تأیید. این فرمان‌ها محلی‌اند و به مدل فرستاده نمی‌شوند. `/model` و `/commands` فقط در گفتگوی تمام‌صفحه (TUI) در دسترس‌اند؛ `/exit` گفتگو را می‌بندد.
 
 در TUI، `/commands` یا تایپ `/` منوی فرمان را باز می‌کند. با ↑/↓ گزینه را انتخاب کنید و Tab را بزنید تا فقط به پیش‌نویس افزوده شود؛ Tab فرمان را اجرا نمی‌کند. برای فرمان پارامتردار، متن را کامل کنید و سپس Enter بزنید. Enter هنگام باز بودن منو همچنان فرمان برجسته را اجرا می‌کند. فرمان ناشناخته مانند `/missing` پاسخ محلی می‌دهد؛ برای فرستادن متن آغازشونده با slash به مدل، آن را با `//` شروع کنید (مثلاً `//missing`). راهنمای کامل در [مرجع YASH](docs/reference.md) است. نشست‌ها خودکار در SQLite ذخیره می‌شوند.
 
@@ -36,7 +36,7 @@ npm link
 - **یک فرایند، بدون وابستگی npm در زمان اجرا.** توسعه با اجرای مستقیم `.ts` روی Node ≥ 24؛ بستهٔ Windows جاوااسکریپت کامپایل‌شده و SQLite داخلی Node را دارد.
 - **لاگ تنها منبع حقیقت است.** هر رویداد یک ردیف در جدول append-only است. تاریخچهٔ گفتگو، ادامهٔ نشست و متریک‌ها همه از همان جدول ساخته می‌شوند.
 - **دو پروتکل provider:** OpenAI Chat Completions و Anthropic Messages، هر دو با استریم و tool calling.
-- **پنج ابزار:** `read_file`، `list_dir`، `write_file`، `edit_file`، `run_shell`. سه ابزار آخر تابع سیاست تأیید هستند.
+- **شش ابزار:** `read_file`، `list_dir`، `ask_user`، `write_file`، `edit_file`، `run_shell`. `ask_user` یک سؤال چندگزینه‌ای می‌پرسد؛ سه ابزار آخر تابع سیاست تأیید هستند.
 - **قابل آزمون توسط عامل دیگر:** با `--script` پاسخ‌های مدل از فایل JSON خوانده می‌شود و بقیهٔ هارنس واقعی اجرا می‌شود؛ خروجی `--json` و کد خروج قرارداد ثابت دارند.
 - **زبان رابط:** فقط انگلیسی. ترمینال‌های Windows متن فارسی را برعکس یا با جعبهٔ خالی نشان می‌دهند ([`spikes/001-tui-bidi`](spikes/001-tui-bidi/README.md)). دادهٔ فارسی (درخواست کاربر، پاسخ مدل، نام فایل) بدون تغییر ذخیره و استریم می‌شود. تاریخ‌ها ISO-8601 UTC.
 - **همهٔ تنظیم‌ها در یک فایل کانفیگ** و ثبت‌شده در لاگ هر نوبت.
@@ -65,7 +65,7 @@ npm link
 
 ## استفاده
 
-نصب‌کننده `PATH` را تغییر نمی‌دهد. در PowerShell، `& "$env:LOCALAPPDATA\Programs\YASH\yash.cmd" --help` را اجرا کنید. برای استفاده از فرمان کوتاه `yash`، پوشهٔ نصب را به `PATH` کاربر اضافه و ترمینال تازه باز کنید.
+نصب‌کننده پوشهٔ نصب را به `PATH` کاربر اضافه می‌کند. پس از نصب، ترمینال تازه باز کنید و `yash --help` را اجرا کنید. حذف نصب فقط ورودی‌ای را برمی‌دارد که نصب‌کننده اضافه کرده است.
 
 نصب‌کنندهٔ جدید `yash.config.json` را کنار `yash.cmd` می‌سازد. `base_url` و `model` را از اطلاعات ارائه‌دهنده پر کنید. برای Anthropic Messages، `api` را `anthropic` بگذارید؛ پیش‌فرض `openai` است. در اجرای سورس یا با `--config` می‌توانید فایل دیگری بدهید. کلید فقط در متغیر محیطی `YASH_API_KEY` قرار می‌گیرد. نمونهٔ فایل تکمیل‌شده:
 
@@ -75,22 +75,55 @@ npm link
 
 `provider_name` is an optional TUI label. When blank or omitted, the header shows the API protocol name.
 
-Full-screen chat loads `/models` in the background at startup and uses the
-active model's limits for the Context gauge. Chat does not wait for discovery;
+In full-screen chat, press **Ctrl+Enter** to queue the draft, even while a reply is running. Use **Ctrl+G** if your terminal cannot distinguish Ctrl+Enter from Enter. When idle, clear the composer and press **Ctrl+Y** to load the oldest queued prompt. Review it, then press **Enter** to send. Nothing is sent automatically. Each session's queue lasts until exit.
+
+**Numbered questions:** YASH can ask you to pick one of 2–9 choices. Press its number in full-screen chat, or type the number and press **Enter** in line mode. Without a terminal, YASH does not choose for you.
+
+**Tool approval `(1/2/3)`:** Press **1** to allow once, **2** to always allow the exact tool call in this session, or **3** to deny. **y** and **n** still work for allow once and deny. No Ctrl+R step. Remembered approvals clear when you switch sessions, set an approval mode, or exit.
+
+**Memory:** Create `~/.yash/memory.md` for preferences across projects, or
+`YASH_MEMORY.md` in your workspace root for project decisions and conventions.
+YASH reloads both on each turn. Each file must be UTF-8 and at most 4 KiB.
+Notes are sent to the active model as reference data; do not put secrets in them.
+YASH does not write memory automatically.
+
+At chat or task startup, YASH detects the OS and checks `PATH` for common CLIs such as `git`, `gh`, `hf`, and `bw`. The model sees their names and can request them through `run_shell`; normal approval rules still apply. Detection does not run the tools or check login status.
+
+Full-screen chat loads the model catalog in the background and uses the active
+model's limits for the Context gauge. `/model` lets you pick a provider, model,
+and reasoning effort. For named providers, start with [`examples/providers.json`](examples/providers.json)
+and pass your edited copy with `--config`. Chat does not wait for discovery;
 if a turn starts first, discovered limits apply to the next turn. Enter
 `/model` to open the picker or retry discovery. The first non-empty result
 is cached until exit. Use
-↑/↓ and Enter to switch models, or Esc to cancel. Selection lasts until exit.
-Requests reserve output space and drop old conversation from the request when
-needed. Saved history stays intact. If the current turn alone exceeds the
-estimated budget, start a shorter turn or select a larger model.
+↑/↓ and Enter to choose a model, then choose reasoning effort: Provider default,
+low, medium, or high. Esc cancels without changing the active model or effort.
+Use Provider default if the model rejects explicit effort. Selection lasts until exit.
+Requests reserve up to a quarter of the known context window for output.
+YASH asks the active model to summarize older messages when estimated input
+usage reaches the compaction threshold. It scales from 55% for input budgets
+of 4,096 or less to 70% at 8,192 or more.
+With an existing summary, the trigger is 20 percentage points higher.
+After summarizing, YASH can drop older steps from the active turn if that
+gets the request down to the target. At the hard limit, it can also shorten
+tool outputs. If summarization fails, YASH keeps full history when it fits
+or falls back to recent history that fits. The current prompt and newest
+active step stay in the request, and tool calls stay paired with results.
+If those cannot fit, YASH reports an error. The TUI reports trimming, and
+none of these changes alter the SQLite transcript.
+
+For longer runs, set `max_steps` in config or pass `--max-steps` (default: 150
+agent steps per turn, excluding summary requests). The TUI shows `Step N/limit`
+while working. Ctrl+C cancels the turn, including summarization, an active shell
+command, or a provider retry wait.
+Cancellation does not undo changes a tool already made.
 
 Some providers list model IDs without context limits. For those models, add
 `"model_context_windows": { "model-id": 8192 }` to your config using the actual
 context window in tokens. Models with unknown limits cannot be selected.
 Sizing uses a conservative byte estimate, not a model-specific tokenizer.
 The TUI Context gauge shows the latest request's estimated share of the input
-budget after reserving output space and trimming old turns. It shows `>100%`
+budget after reserving output space and summarizing older turns if needed. It shows `>100%`
 if the current turn cannot fit, and no estimate before the first request,
 after switching models, or when the budget is unknown.
 
@@ -107,7 +140,7 @@ yash --help
 
 بدون مدل و بدون شبکه: `yash "x" --script examples/demo.script.json --yes`.
 
-`yash.config.json` در `.gitignore` است و کلید API فقط از متغیر محیطی خوانده می‌شود. جزئیات در [docs/reference.md](docs/reference.md).
+`yash.config.json` در `.gitignore` است. کانفیگ ساده از `YASH_API_KEY` و کانفیگ چندارائه‌دهنده از متغیر محیطی تعیین‌شده در `api_key_env` استفاده می‌کند. جزئیات در [docs/reference.md](docs/reference.md).
 
 ## هشدار امنیتی
 

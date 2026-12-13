@@ -1,15 +1,21 @@
 {
   "name": "yash",
-  "version": "1.0.2",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=24" },
   "bin": { "yash": "src/cli.ts" },
   "scripts": {
     "yash": "node src/cli.ts",
+    "yash:node": "node src/cli.ts",
+    "yash:bun": "bun src/cli.ts",
     "build:windows": "node scripts/build-windows.ts",
     "test": "node --test",
+    "test:node": "node --test",
+    "test:bun": "bun test",
     "smoke": "node scripts/smoke.ts",
+    "smoke:node": "node scripts/smoke.ts",
+    "smoke:bun": "bun scripts/smoke.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

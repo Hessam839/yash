@@ -1,13 +1,16 @@
 // Full-screen chat (sketch C): alternate screen, raw keys, side panel with live metrics. Used only when both ends are a TTY;
 // pipes and --json keep the line mode in src/cli.ts, so agents and scripts never see escape codes.
-import { isApprovalMode } from './config.ts';
+import { HttpProvider } from './provider.ts';
+import { anthropic } from './anthropic.ts';
+import { openai } from './openai.ts';
+import { isApprovalMode, REASONING_EFFORTS } from './config.ts';
 import { CHAT_COMMANDS, handleChatCommand } from './chat-commands.ts';
 import type { EventType } from './db.ts';
-import { runTurn, sessionCommand, type RunOpts } from './loop.ts';
+import { reviewApproval, runTurn, sessionCommand, type RunOpts } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
-import { bodyRows, chatRows, composer, floatingBox, frame, MIN_COLS, MIN_ROWS, type Line, type View } from './screen.ts';
-import { METRIC_LABELS, T } from './text.ts';
-import type { Approval } from './tools.ts';
+import { bodyRows, chatRows, composer, floatingBox, frame, MIN_COLS, MIN_ROWS, THEMES, WIDE_COLS, type Theme, type Line, type View } from './screen.ts';
+import { APPROVAL_OPTIONS, METRIC_LABELS, T, choicePrompt, questionLines } from './text.ts';
+import { approvalKey, type Approval, type AskUser } from './tools.ts';
 import type { ContextUsage, ModelInfo } from './types.ts';
 
 export type TermIn = {
@@ -26,38 +29,67 @@ const COMMANDS = ['/model', '/exit', '/approve', ...CHAT_COMMANDS.filter((c) => 
 const commandLabel = (cmd: string) => cmd === '/model' ? 'Choose model' : CHAT_COMMANDS.find((c) => c.name === cmd)?.summary ?? '';
 const FRAME_MS = 16; // at most ~60 redraws a second while a reply streams (Part79)
 const short = (s: string) => { const v = s.replace(/\s+/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
-// Scroll keys, in rows (page = one screen of chat). The mouse wheel arrives as arrow keys: alternate scroll mode
-// (DECSET 1007) makes the terminal translate it on the alternate screen, so text selection keeps working.
-// Windows Terminal sends one arrow per wheel event (measured), so an arrow moves the usual 3 lines of one wheel notch.
-// ponytail: keyboard arrows move 3 lines too, since the two cannot be told apart. Upgrade: SGR mouse (1000/1006), which costs native selection.
-const LINE = 3;
+const ARROWS: Record<string, number> = { '\x1b[A': -1, '\x1bOA': -1, '\x1b[B': 1, '\x1bOB': 1 };
 const SCROLL: Record<string, (page: number) => number> = {
-  '\x1b[A': () => -LINE, '\x1bOA': () => -LINE, '\x1b[B': () => LINE, '\x1bOB': () => LINE, '\x1b[5~': (p) => -p, '\x1b[6~': (p) => p,
+  '\x1b[5~': (p) => -p, '\x1b[6~': (p) => p,
   '\x1b[H': () => -Infinity, '\x1b[1~': () => -Infinity, '\x1bOH': () => -Infinity,
   '\x1b[F': () => Infinity, '\x1b[4~': () => Infinity, '\x1bOF': () => Infinity,
 };
 const ESCAPE = /^\x1b(?:\[[0-?]*[ -/]*[@-~]|O.)?/; // one CSI or SS3 sequence, or a lone ESC
+const ENHANCED_KEYS: Record<string, string> = {
+  '\x1b[27u': '\x1b', '\x1b[13u': '\r', '\x1b[57414u': '\r',
+  '\x1b[99;5u': '\x03', '\x1b[100;5u': '\x04', '\x1b[121;5u': '\x19',
+  '\x1b[103;5u': '\x07', '\x1b[13;5u': '\x07', '\x1b[57414;5u': '\x07', '\x1b[27;5;13~': '\x07',
+  '\n': '\x07', // Legacy Ctrl+Enter (including Windows Terminal) sends LF; Enter sends CR.
+};
 
 export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void> {
   const chat: Line[] = [];
   let text = '';
   let caret = 0; // UTF-16 offset at a code-point boundary
+  const prompts: string[] = [];
+  const queues = new Map<string, string[]>();
+  let queue: string[] = [];
+  let historyIndex: number | undefined;
+  let draft = { text, caret };
+  const recall = (step: number) => {
+    const index = historyIndex ?? prompts.length;
+    const next = Math.max(0, Math.min(prompts.length, index + step));
+    if (next === index) return;
+    if (historyIndex === undefined) draft = { text, caret };
+    historyIndex = next === prompts.length ? undefined : next;
+    if (historyIndex === undefined) ({ text, caret } = draft);
+    else { text = prompts[next]; caret = text.length; }
+  };
   let sessionId = o.sessionId;
   let hasTurn = false;
   let closed = false;
   let current: Line | null = null; // the assistant line that is streaming
-  let pending: ((a: Approval) => void) | null = null;
+  const grants = new Set<string>();
+  let pending: { count: number; approval: boolean; finish: (choice?: number) => void } | undefined;
+  let choiceVisible = false;
   let busy = false;
+  let step = 0;
   let commandIndex = 0;
   const commandsOpen = () => !busy && text === '/';
   let config = o.config;
   let contextUsage: ContextUsage | undefined;
   // ponytail: cache for this TUI run; add explicit refresh if live catalog changes matter.
+  const initial = o.provider;
+  const localConfig = { ...config, api: 'lmstudio', provider_name: config.lm_studio_provider_name.trim() || 'LM Studio', model: config.lm_studio_model, base_url: config.lm_studio_base_url };
+  const choices = config.providers ? [{ provider: initial, config }, ...Object.entries(config.providers).filter(([id]) => id !== config.default_provider).map(([id, profile]) => {
+    const next = { ...config, ...profile, default_provider: id };
+    const provider = new HttpProvider(profile.api === 'anthropic' ? anthropic : openai, next, process.env[profile.api_key_env] || (id === 'lmstudio' ? 'lm-studio' : ''));
+    return { provider, config: next };
+  })] : [{ provider: initial, config }, { provider: new HttpProvider(openai, localConfig, process.env.LM_STUDIO_API_KEY || 'lm-studio'), config: localConfig }];
+  let active = 0, selected = 0;
   let modelCatalog: ModelInfo[] | undefined;
   let catalogRequest: Promise<ModelInfo[]> | undefined;
   const catalogAbort = new AbortController();
   let startupModel: ModelInfo | undefined;
-  let picker: { index: number; models?: ModelInfo[]; error?: string } | undefined;
+  const themes = Object.keys(THEMES) as Theme[];
+  let theme: Theme = 'Classic';
+  let picker: { index: number; themes?: boolean; providers?: boolean; models?: ModelInfo[]; modelIndex?: number; error?: string } | undefined;
   let controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let top: number | undefined; // first chat row shown while scrolled up; undefined follows the newest output
@@ -78,7 +110,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   };
   const side = (context: Line): Line[] => {
     const m = sessionMetrics(o.store, sessionId) as unknown as Record<string, number | null>;
-    const metric = (k: string): Line => ({ text: `${METRIC_LABELS[k]}: ${m[k] ?? '—'}`, tone: k === 'tool_errors' && m[k] ? 'error' : 'plain' });
+    const metric = (k: string): Line => ({ text: `${k === 'steps' ? 'model requests' : METRIC_LABELS[k]}: ${m[k] ?? '—'}`, tone: k === 'tool_errors' && m[k] ? 'error' : 'plain' });
     return [{ text: 'SESSION', tone: 'accent' }, { text: o.store.session(sessionId)?.name ?? sessionId, tone: 'plain' }, context,
       { text: T.approvalMode(config.approval), tone: 'plain' }, { text: '', tone: 'plain' },
       { text: 'ACTIVITY', tone: 'accent' }, ...ACTIVITY_KEYS.map(metric), { text: '', tone: 'plain' },
@@ -87,11 +119,14 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   const pickerRows = (rows: number): string[] => {
     if (!picker) return [];
     const { index, models } = picker;
+    if (picker.modelIndex !== undefined) return [T.effortTitle, ...REASONING_EFFORTS.map((effort, i) => `${index === i ? '>' : ' '} ${effort || T.effortDefault}`)];
+    if (picker.themes) return ['Themes | Enter select | Esc cancel', ...themes.map((name, i) => `${index === i ? '>' : ' '} ${theme === name ? '*' : ' '} ${name}`)];
+    if (picker.providers) return ['Providers | Enter select | Esc cancel', ...choices.map((c, i) => (index === i ? '> ' : '  ') + (c.config.provider_name.trim() || c.provider.api))];
     if (!models) return [T.modelLoading, 'Esc cancel'];
     const count = Math.min(7, rows - 6, models.length);
     const start = Math.max(0, Math.min(index - Math.floor(count / 2), models.length - count));
     return [T.modelTitle, ...models.slice(start, start + count).map((m, i) =>
-      `${start + i === index ? '>' : ' '} ${m.id === o.provider.model ? '*' : ' '} ${m.context || m.input ? ' ' : '?'} ${m.id}`),
+      `${start + i === index ? '>' : ' '} ${m.id === choices[selected].provider.model ? '*' : ' '} ${m.context || m.input ? ' ' : '?'} ${m.id}`),
       picker.error ?? T.modelPosition(index + 1, models.length)];
   };
   const commandRows = (rows: number): string[] => {
@@ -106,29 +141,62 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     if (top !== undefined && top >= lastTop()) top = undefined; // a resize can make the whole chat fit
     const below = top === undefined ? 0 : chatRows(chat, cols) - top - bodyRows(cols, rows);
     const context = contextLine();
-    const view: View = { head: `${o.provider.model}  ·  ${config.provider_name.trim() || o.provider.api}  ·  ${o.cwd}`,
+    const provider = config.provider_name.trim() || o.provider.api;
+    const effort = config.reasoning_effort || 'default';
+    const divider = cols < WIDE_COLS ? ' · ' : '  ·  ';
+    const head = [provider, o.provider.model, `Effort: ${effort}`, ...(busy && step ? [T.tuiStep(step, config.max_steps)] : []), o.cwd].join(divider);
+    const view: View = { head,
       side: side(context), summary: `${context.text}  ·  ${config.approval}`, chat, top,
-      hint: pending ? T.tuiApprovalHint : below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint,
-      input: pending ? T.tuiApprove : busy ? T.tuiBusy : T.tuiPrompt + text, inputCursor: pending || busy ? undefined : T.tuiPrompt.length + caret, inputTone: pending ? 'ask' : busy ? 'dim' : 'plain' };
-    const lines = frame(view, cols, rows);
+      hint: pending ? pending.approval ? APPROVAL_OPTIONS[1] : '' : (queue.length ? T.tuiQueued(queue.length, !busy) : '') + (below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint),
+      status: pending?.approval ? APPROVAL_OPTIONS[0] : contextUsage?.compaction === 'running' ? T.contextCompacting
+        : contextUsage?.compaction === 'failed' ? T.contextCompactionFailed
+        : contextUsage?.compaction === 'trimmed' ? T.contextTrimmed : busy ? T.tuiBusy : undefined,
+      input: pending ? choicePrompt(pending.count) : T.tuiPrompt + text,
+      inputCursor: pending ? undefined : T.tuiPrompt.length + caret, inputTone: pending ? 'ask' : 'plain' };
+    const lines = frame(view, cols, rows, theme);
     const box = picker ? pickerRows(rows) : commandsOpen() ? commandRows(rows) : undefined;
     // Synchronized output (DEC 2026): terminals that know it show the frame at once; the rest ignore the mode.
     const cursor = box || cols < MIN_COLS || rows < MIN_ROWS ? '\x1b[?25l' :
       `\x1b[${rows - 1};${composer(view.input, cols, view.inputCursor).column}H\x1b[?25h`;
     output.write('\x1b[?2026h' + lines.map((l, i) => `\x1b[${i + 1};1H${l}`).join('') +
-      (box ? floatingBox(box, cols, rows) : '') + cursor + '\x1b[?2026l');
+      (box ? floatingBox(box, cols, rows, theme) : '') + cursor + '\x1b[?2026l');
+    choiceVisible = !!pending && cols >= MIN_COLS && rows >= MIN_ROWS;
   };
   const draw = () => { if (!closed) timer ??= setTimeout(paint, FRAME_MS); };
   const say = (line: Line) => { current = null; chat.push(line); draw(); };
 
-  const approve = (tool: string, args: Record<string, unknown>) => new Promise<Approval>((resolve) => {
+  const choose = (count: number, approval = false) => new Promise<number | undefined>((resolve) => {
+    choiceVisible = false;
+    pending = { count, approval, finish: (choice) => {
+      pending = undefined;
+      if (choice !== undefined) say({ text: `Selected ${choice}`, tone: 'ask' });
+      resolve(choice);
+    } };
+  });
+  const askUser: AskUser = (question, options) => {
+    if (closed || controller.signal.aborted) return Promise.resolve(undefined);
+    top = undefined;
+    say({ text: questionLines(question, options).join('\n'), tone: 'ask' });
+    return choose(options.length);
+  };
+  const approve = async (tool: string, args: Record<string, unknown>, prompt: string): Promise<Approval> => {
+    const signal = controller.signal;
+    const key = approvalKey(tool, args);
+    if (closed || signal.aborted) return 'rejected';
+    if (grants.has(key)) return 'allowed';
+    const review = config.approval === 'smart' ? await reviewApproval(o.provider, prompt, tool, args, signal) : undefined;
+    if (closed || signal.aborted) return 'rejected';
     say({ text: T.tuiAsk(tool), tone: 'ask' });
     say({ text: JSON.stringify(args, null, 2), tone: 'dim' });
-    pending = (a) => { pending = null; say({ text: a === 'allowed' ? 'y' : 'n', tone: 'ask' }); resolve(a); };
-  });
+    if (review) say({ text: review, tone: 'ask' });
+    const choice = await choose(3, true);
+    if (signal.aborted) return 'rejected';
+    if (choice === 2) grants.add(key);
+    return choice === 1 || choice === 2 ? 'allowed' : 'rejected';
+  };
 
   const modelNotice = (text: string, tone: Line['tone']) => { top = undefined; say({ text, tone }); };
-  const loadCatalog = () => catalogRequest ??= o.provider.listModels!(catalogAbort.signal).then((models) => {
+  const loadCatalog = () => catalogRequest ??= initial.listModels!(catalogAbort.signal).then((models) => {
     if (models.length) modelCatalog = models;
     return models;
   }).finally(() => { catalogRequest = undefined; });
@@ -141,12 +209,13 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     }
   };
   const openPicker = async () => {
-    const { provider } = o;
+    const { provider } = choices[selected];
+    picker = undefined;
     if (!provider.listModels || !provider.selectModel) return modelNotice(T.modelUnsupported, 'error');
     const state = picker = { index: 0 };
     draw();
     try {
-      const models = modelCatalog ?? await loadCatalog();
+      const models = provider === initial ? modelCatalog ?? await loadCatalog() : await provider.listModels(catalogAbort.signal);
       if (picker !== state) return;
       if (!models.length) { picker = undefined; return modelNotice(T.modelEmpty, 'error'); }
       picker.models = models;
@@ -165,31 +234,52 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       return;
     }
     const { models, index } = picker;
+    if ((picker.providers || picker.themes) && output.columns >= MIN_COLS && output.rows >= MIN_ROWS) {
+      const delta = ARROWS[key] ?? SCROLL[key]?.(7);
+      if (delta) picker.index = Math.min((picker.themes ? themes : choices).length - 1, Math.max(0, index + Math.sign(delta)));
+      if (key === '\r' || key === '\n') {
+        if (picker.themes) { theme = themes[index]; picker = undefined; }
+        else { selected = index; void openPicker(); }
+      }
+      return;
+    }
     if (!models || output.columns < MIN_COLS || output.rows < MIN_ROWS) return;
-    const delta = SCROLL[key]?.(7);
+    const { modelIndex } = picker;
+    const delta = ARROWS[key] ?? SCROLL[key]?.(7);
     if (delta) {
       picker.error = undefined;
-      const step = Math.abs(delta) === LINE ? Math.sign(delta) : delta;
-      picker.index = Math.max(0, Math.min(models.length - 1, index + step));
+      const count = modelIndex === undefined ? models.length : REASONING_EFFORTS.length;
+      picker.index = Math.max(0, Math.min(count - 1, index + delta));
     }
     if (key === '\r' || key === '\n') {
-      const model = models[index];
+      const model = models[modelIndex ?? index];
+      if (modelIndex === undefined) {
+        if ((!model.context && !model.input) || model.context === 1) { picker.error = T.modelUnknownContext; return; }
+        picker.modelIndex = index;
+        const effort = selected === active && model.id === o.provider.model ? config.reasoning_effort : choices[selected].config.reasoning_effort;
+        picker.index = REASONING_EFFORTS.indexOf(effort);
+        return;
+      }
+      const reasoning_effort = REASONING_EFFORTS[index];
       try {
-        o.provider.selectModel!(model);
+        choices[selected].provider.selectModel!(model, reasoning_effort);
       } catch {
-        picker.error = T.modelUnknownContext;
+        picker = { index: modelIndex, models, error: T.modelUnknownContext };
         return;
       }
       picker = undefined;
       startupModel = undefined;
-      config = { ...config, model: model.id };
+      active = selected;
+      o.provider = choices[active].provider;
+      config = { ...choices[active].config, approval: config.approval, model: model.id, reasoning_effort };
       contextUsage = undefined;
-      modelNotice(T.modelChanged(model.id), 'ok');
+      modelNotice(T.modelChanged(model.id, reasoning_effort), 'ok');
     }
   };
 
   const entry = (type: EventType, p: any) => {
     if (type === 'user/message' && !p.synthetic) {
+      prompts.push(p.content.startsWith('/') ? '/' + p.content : p.content);
       if (hasTurn) say({ text: T.turnDivider, tone: 'dim' });
       hasTurn = true;
       say({ text: T.tuiPrompt + p.content, tone: 'accent' });
@@ -204,28 +294,36 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   };
   const loadChat = () => {
     chat.length = 0;
+    prompts.length = 0;
+    queue = queues.get(sessionId) ?? [];
+    historyIndex = undefined;
     hasTurn = false;
     top = undefined;
     current = null;
     contextUsage = undefined;
-    for (const { type, payload } of o.store.events(sessionId)) entry(type, payload);
+    for (const { type, payload } of o.store.conversation(sessionId)) entry(type, payload);
   };
 
   const turn = async (prompt: string) => {
     busy = true;
+    step = 0;
     controller = new AbortController();
     try {
       await runTurn({
-        ...o, sessionId, config, approve, signal: controller.signal,
+        ...o, sessionId, config, askUser, approve: (tool, args) => approve(tool, args, prompt), signal: controller.signal,
         onContextUsage: (usage) => { contextUsage = usage; draw(); },
         onDelta: (t) => { if (!current) chat.push((current = { text: T.assistantEntry, tone: 'plain' })); current.text += t; draw(); },
-        onEvent: entry,
+        onEvent: (type, payload) => {
+          if (type === 'request/header') { step = payload.step; draw(); }
+          entry(type, payload);
+        },
       }, prompt);
     } catch (e) {
       say({ text: 'error: ' + (e instanceof Error ? e.message : String(e)), tone: 'error' });
     }
     busy = false;
     applyStartupModel();
+    draw();
   };
 
   return new Promise<void>((resolve) => {
@@ -240,7 +338,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       process.off('exit', restore);
       process.off('SIGTERM', terminate);
       process.off('SIGHUP', hangup);
-      try { output.write('\x1b[?1007l\x1b[?25h\x1b[?1049l'); }
+      try { output.write('\x1b[<u\x1b[?1007l\x1b[?25h\x1b[?1049l'); }
       catch { /* Broken output must not keep input in raw mode. */ }
       finally {
         input.setRawMode(false);
@@ -254,25 +352,49 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     const right = () => caret + (text.codePointAt(caret)! > 0xffff ? 2 : caret < text.length ? 1 : 0);
     const onKey = (chunk: string) => {
       for (let i = 0; i < chunk.length;) {
-        if (chunk[i] === '\x1b') { // scroll keys; any other sequence (function keys) is skipped whole, never typed
-          const seq = ESCAPE.exec(chunk.slice(i))![0];
-          i += seq.length;
+        const key = chunk[i] === '\x1b' ? ESCAPE.exec(chunk.slice(i))![0] : String.fromCodePoint(chunk.codePointAt(i)!);
+        i += key.length;
+        const c = ENHANCED_KEYS[key] ?? key;
+        if (c.startsWith('\x1b')) {
+          const seq = c;
           if (picker) { pickerKey(seq); continue; }
           const rows = SCROLL[seq];
-          if (commandsOpen()) {
+          const arrow = ARROWS[seq];
+          if (seq === '\x1b[5~' || seq === '\x1b[6~') scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
+          else if (commandsOpen()) {
             if (seq === '\x1b') { text = ''; caret = 0; }
-            else if (rows) commandIndex = Math.max(0, Math.min(COMMANDS.length - 1, commandIndex + Math.sign(rows(1))));
-          } else if (!busy && (seq === '\x1b[D' || seq === '\x1bOD')) caret = left();
-          else if (!busy && (seq === '\x1b[C' || seq === '\x1bOC')) caret = right();
-          else if (!busy && seq === '\x1b[3~') text = text.slice(0, caret) + text.slice(right());
-          else if (!busy && text && rows?.(1) === -Infinity) caret = 0;
-          else if (!busy && text && rows?.(1) === Infinity) caret = text.length;
+            else if (arrow || rows) commandIndex = Math.max(0, Math.min(COMMANDS.length - 1, commandIndex + (arrow ?? Math.sign(rows(1)))));
+          } else if (!pending && arrow) recall(arrow);
+          else if (!pending && (seq === '\x1b[D' || seq === '\x1bOD')) caret = left();
+          else if (!pending && (seq === '\x1b[C' || seq === '\x1bOC')) caret = right();
+          else if (!pending && seq === '\x1b[3~') text = text.slice(0, caret) + text.slice(right());
+          else if (!pending && text && rows?.(1) === -Infinity) caret = 0;
+          else if (!pending && text && rows?.(1) === Infinity) caret = text.length;
           else if (rows) scroll(rows(Math.max(1, bodyRows(output.columns, output.rows) - 1)));
           continue;
         }
-        const c = String.fromCodePoint(chunk.codePointAt(i)!);
-        i += c.length;
         if (picker) { pickerKey(c); continue; }
+        if (c === '\x07') { // Ctrl+Enter (or Ctrl+G on legacy terminals)
+          const prompt = text.trim();
+          if (!pending && prompt && (!prompt.startsWith('/') || prompt.startsWith('//'))) {
+            queue.push(prompt.startsWith('//') ? prompt.slice(1) : prompt);
+            queues.set(sessionId, queue);
+            text = '';
+            caret = 0;
+            historyIndex = undefined;
+          } else if (!pending && prompt) say({ text: T.tuiQueueCommands, tone: 'dim' });
+          continue;
+        }
+        if (c === '\x19') { // Ctrl+Y: move next prompt into empty composer for explicit Enter
+          if (!busy && !pending && !text && queue.length) {
+            const prompt = queue.shift()!;
+            text = prompt.startsWith('/') ? '/' + prompt : prompt;
+            caret = text.length;
+            historyIndex = undefined;
+            break; // require a separate input after previewing the queued prompt
+          }
+          continue;
+        }
         if (c === '\t') {
           if (!pending && commandsOpen() && output.columns >= MIN_COLS && output.rows >= MIN_ROWS) {
             const command = COMMANDS[commandIndex];
@@ -283,20 +405,26 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
         }
         if (c === '\x03') { // Ctrl+C: cancel the running turn; quit when idle
           if (!busy) return restore();
-          pending?.('rejected');
           controller.abort();
+          pending?.finish();
         } else if (c === '\x04') { if (!busy) return restore(); }
-        else if (pending) pending(c === 'y' || c === 'Y' ? 'allowed' : 'rejected'); // fail-closed: any other key is "no"
-        else if (c === '\r' || c === '\n') {
+        else if (pending) {
+          // Only accept a standalone answer after rendering the prompt, not draft text or a multi-key paste.
+          const choice = pending.approval && /^[yn]$/i.test(c) ? c.toLowerCase() === 'y' ? 1 : 3 : /^[1-9]$/.test(c) ? Number(c) : 0;
+          if (choiceVisible && key === chunk && choice > 0 && choice <= pending.count) pending.finish(choice);
+        }
+        else if (c === '\r') {
           if (commandsOpen() && (output.columns < MIN_COLS || output.rows < MIN_ROWS)) continue;
           const line = commandsOpen() ? COMMANDS[commandIndex] : text.trim();
           if (busy || !line) continue;
           const escaped = line.startsWith('//');
           text = '';
           caret = 0;
+          historyIndex = undefined;
           if (line === '/commands') { text = '/'; caret = 1; commandIndex = 0; continue; }
           if (line === '/exit') return restore();
-          if (line === '/model') { void openPicker(); continue; }
+          if (line === '/themes') { picker = { themes: true, index: themes.indexOf(theme) }; continue; }
+          if (line === '/model') { picker = { providers: true, index: active }; continue; }
           if (line.startsWith('/') && !escaped) {
             const result = handleChatCommand(line, { cwd: o.cwd, configPath: o.runtimePaths?.configPath,
               dbPath: o.runtimePaths?.dbPath ?? '(unavailable)', config, store: o.store, sessionId });
@@ -305,22 +433,22 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           if (line.startsWith('/approve') && (line.length === 8 || /\s/.test(line[8]))) {
             const mode = line.slice('/approve'.length).trim();
             top = undefined;
-            if (isApprovalMode(mode)) config = { ...config, approval: mode };
+            if (isApprovalMode(mode)) { grants.clear(); config = { ...config, approval: mode }; }
             if (!mode || isApprovalMode(mode)) say({ text: T.approvalMode(config.approval), tone: 'ok' });
             if (!isApprovalMode(mode)) say({ text: T.approvalUsage, tone: 'dim' });
             continue;
           }
           const local = sessionCommand(line, o.store, o.cwd, sessionId, o.provider.model);
           if (local) {
-            if (local.next) { sessionId = local.next; loadChat(); }
+            if (local.next) { grants.clear(); sessionId = local.next; loadChat(); }
             top = undefined;
             say({ text: local.message, tone: 'accent' });
           } else void turn(escaped ? line.slice(1) : line);
-        } else if (!busy && (c === '\x7f' || c === '\b')) {
+        } else if (c === '\x7f' || c === '\b') {
           const start = left();
           text = text.slice(0, start) + text.slice(caret);
           caret = start;
-        } else if (!busy && c >= ' ') {
+        } else if (c >= ' ') {
           text = text.slice(0, caret) + c + text.slice(caret);
           caret += c.length;
         }
@@ -331,7 +459,9 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     process.once('SIGTERM', terminate);
     process.once('SIGHUP', hangup);
     process.once('exit', restore); // a crash still gives the user their terminal back
-    output.write('\x1b[?1049h\x1b[?1007h\x1b[2J');
+    // ponytail: disable wheel-to-arrow translation; add native mouse events if wheel scrolling is needed.
+    // Request distinct Ctrl+Enter where supported; Ctrl+G works without keyboard enhancements.
+    output.write('\x1b[?1049h\x1b[?1007l\x1b[>1u\x1b[2J');
     input.setRawMode(true);
     input.setEncoding('utf8');
     input.on('data', onKey);
@@ -341,6 +471,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     draw();
     if (o.provider.listModels && o.provider.selectModel) {
       void loadCatalog().then((models) => {
+        if (o.provider !== initial) return;
         startupModel = models.find((model) => model.id === o.provider.model);
         applyStartupModel();
       }).catch(() => {}); // discovery is optional; /model can retry

@@ -15,7 +15,7 @@ const file = (content: string) => {
 
 test('config: defaults, then the file, then flags; a BOM is tolerated', () => {
   assert.deepEqual(loadConfig(), DEFAULTS);
-  assert.deepEqual(Object.keys(DEFAULTS), ['provider_name', 'api', 'base_url', 'model', 'approval', 'max_tokens', 'max_steps', 'repeat_limit', 'max_output_chars', 'max_stream_chars',
+  assert.deepEqual(Object.keys(DEFAULTS), ['provider_name', 'api', 'base_url', 'model', 'reasoning_effort', 'lm_studio_base_url', 'lm_studio_provider_name', 'lm_studio_model', 'approval', 'max_tokens', 'max_steps', 'repeat_limit', 'max_output_chars', 'max_stream_chars',
     'max_file_bytes', 'max_command_chars', 'shell_timeout_ms', 'max_attempts', 'request_timeout_ms', 'model_context_windows']);
   const path = file('\uFEFF' + JSON.stringify({ provider_name: 'Example Gateway', api: 'anthropic', model: 'مدل', max_steps: 7 }));
   assert.deepEqual(loadConfig(path), { ...DEFAULTS, provider_name: 'Example Gateway', api: 'anthropic', model: 'مدل', max_steps: 7 });
@@ -23,6 +23,15 @@ test('config: defaults, then the file, then flags; a BOM is tolerated', () => {
   assert.equal(loadConfig(undefined, { repeat_limit: 5 }).repeat_limit, 5);
   assert.equal(DEFAULTS.max_stream_chars, 1_000_000);
   assert.equal(DEFAULTS.max_steps, 150); // loading never mutates the defaults
+});
+
+test('config: nested providers select explicit default, reject invalid inactive profiles', () => {
+  const schema = { config_version: 2, providers: { first: { api: 'anthropic', base_url: 'https://example.org/v1' }, local: { api: 'openai', base_url: 'http://localhost:1234/v1', model: 'local-model' } }, default_provider: 'local' };
+  const load = () => loadConfig(file(JSON.stringify(schema)));
+  assert.equal(load().model, 'local-model');
+  assert.equal(load().providers?.first.api, 'anthropic');
+  schema.providers.first.api = 'typo';
+  assert.throws(load, /providers.first/);
 });
 
 test('config: fail-closed on unknown keys, wrong types and unreadable files', () => {
@@ -37,8 +46,10 @@ test('config: fail-closed on unknown keys, wrong types and unreadable files', ()
   for (const max_stream_chars of [0, 2 ** 31]) bad(JSON.stringify({ max_stream_chars }), /max_stream_chars/);
   bad('{"shell_timeout_ms": null}', /"shell_timeout_ms"/);
   bad('{"model_context_windows":{"m":"8192"}}', /"model_context_windows"/);
+  bad('{"reasoning_effort":"invalid"}', /"reasoning_effort"/);
+  assert.equal(loadConfig(file('{"reasoning_effort":"high"}')).reasoning_effort, 'high');
   assert.deepEqual(loadConfig(file('{"model_context_windows":{"m":8192}}')).model_context_windows, { m: 8192 });
-  for (const approval of ['ask', 'allow', 'disable']) assert.equal(loadConfig(file(JSON.stringify({ approval }))).approval, approval);
+  for (const approval of ['ask', 'smart', 'allow', 'disable']) assert.equal(loadConfig(file(JSON.stringify({ approval }))).approval, approval);
   bad('{"approval":"always"}', /"approval"/);
   bad('{"approval":true}', /"approval"/);
   bad('{"model": 5}', /invalid value for "model" in config; expected a string/);

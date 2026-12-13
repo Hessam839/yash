@@ -16,44 +16,11 @@ export const openai: Wire = {
   path: '/chat/completions',
   headers: (apiKey) => ({ authorization: `Bearer ${apiKey}` }),
   // max_tokens is not sent: it is optional here and its name differs between servers (max_tokens / max_completion_tokens).
-  body: ({ model }, messages, tools) => ({
+  body: ({ model, reasoning_effort }, messages, tools) => ({
     model, messages: messages.map(toWire), stream: true, stream_options: { include_usage: true },
-    tools: tools.map((t) => ({ type: 'function', function: t })),
+    ...(reasoning_effort ? { reasoning_effort } : {}),
+    ...(tools.length ? { tools: tools.map((t) => ({ type: 'function', function: t })) } : {}),
   }),
-  prepareSuffixSizer(messages, envelopeBytes) {
-    // System messages are always retained, so serialize those up front. Other wire
-    // messages are visited only as far back as callers request candidate starts.
-    const wireBytes = new Map<number, number>();
-    const system = messages.flatMap((message, i) => {
-      if (message.role !== 'system') return [];
-      const bytes = Buffer.byteLength(JSON.stringify(toWire(message)));
-      wireBytes.set(i, bytes);
-      return [i];
-    });
-    const systemBytes = system.reduce((total, i) => total + wireBytes.get(i)!, 0);
-    const suffixBytes = new Array<number>(messages.length + 1);
-    suffixBytes[messages.length] = 0;
-    let scannedTo = messages.length;
-    return (start) => {
-      // Build suffix sums backwards, preserving results for later probes closer to
-      // the beginning without touching any earlier messages yet.
-      for (let i = scannedTo - 1; i >= start; i--) {
-        let bytes = wireBytes.get(i);
-        if (bytes === undefined) {
-          bytes = Buffer.byteLength(JSON.stringify(toWire(messages[i]!)));
-          wireBytes.set(i, bytes);
-        }
-        suffixBytes[i] = suffixBytes[i + 1]! + bytes;
-      }
-      scannedTo = Math.min(scannedTo, start);
-      const suffixCount = messages.length - start;
-      const itemCount = system.length + suffixCount;
-      const itemBytes = systemBytes + suffixBytes[start]!;
-      // JSON.stringify's empty messages array is already in envelopeBytes; replace its []
-      // with the concatenated system prefix and original suffix, including only needed commas.
-      return envelopeBytes + itemBytes + Math.max(0, itemCount - 1);
-    };
-  },
   async read(events, onText, tick) {
     let content = '';
     let finish = 'incomplete'; // stays 'incomplete' if the stream ends without a finish_reason

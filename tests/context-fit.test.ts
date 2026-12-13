@@ -39,107 +39,126 @@ function framedBytes(wire: Wire, messages: Message[], schemas: ToolSchema[]) {
   const request = wire.api === 'openai' ? { ...body, max_completion_tokens: 80 } : body;
   return Buffer.byteLength(JSON.stringify(request)) + 16 * (messages.length + schemas.length + 1);
 }
-function reference(wire: Wire, messages: Message[], schemas: ToolSchema[], budget: number, turnStart: number) {
-  const system = messages.filter((m) => m.role === 'system');
-  const starts = messages.flatMap((m, i) => m.role === 'user' && i <= turnStart ? [i] : []);
-  const fit = (i: number) => [...system, ...messages.slice(starts[i])];
-  const candidates = starts.map((_, i) => ({ messages: fit(i), bytes: framedBytes(wire, fit(i), schemas) }));
-  const chosen = candidates.find((candidate) => candidate.bytes <= budget);
-  if (!chosen) throw new Error('Current turn and tool schemas exceed model context budget');
-  return chosen;
-}
 
-for (const [name, wire] of [['OpenAI', openai], ['Anthropic', anthropic]] as const) {
-  test(`${name}: fit and usage exactly match brute-force wire-byte reference`, () => {
-    const budget = 1250;
+for (const wire of [openai, anthropic]) {
+  test(`${wire.api}: compaction summarizes the oldest third and keeps newer messages`, async () => {
+    const budget = 4096;
     const provider = make(wire, budget);
-    const expected = reference(wire, history, tools, budget, 7);
-    let usage: { estimated: number; budget: number } | undefined;
-    const actual = provider.fitContext!(history, tools, 7, (value) => { usage = value; });
-    assert.deepEqual(actual, expected.messages);
-    assert.deepEqual(usage, { estimated: expected.bytes, budget });
-    assert.equal(actual[0]?.role, 'system');
-    assert.equal(actual.at(-1), history.at(-1));
-    assert.equal(framedBytes(wire, actual, tools), expected.bytes);
-    if (wire.api === 'anthropic') {
-      const body = wire.body({ ...DEFAULTS, model: 'fit-test', max_tokens: 80 }, actual, tools) as any;
-      assert.equal(body.system, 'Keep answers short. فارسی.');
-      assert.ok(body.messages.some((m: any) => m.role === 'assistant' && m.content.some((b: any) => b.type === 'redacted_thinking' && b.data === 'opaque')));
-      assert.equal(body.messages.filter((m: any) => m.role === 'user').every((m: any) => Array.isArray(m.content)), true);
-    }
-  });
+    const snapshots = structuredClone(history);
+    let input = '';
+    let calls = 0;
+    provider.complete = async (messages, schemas) => {
+      assert.deepEqual(schemas, []);
+      assert.ok(framedBytes(wire, messages, schemas) <= budget);
+      const { priorSummary, transcript } = JSON.parse(messages[1]!.content);
+      assert.equal(priorSummary, calls ? `Summary ${calls}` : '');
+      input += transcript;
+      return { content: `Summary ${++calls}`, finish_reason: 'stop', tool_calls: [], usage: null, attempts: 1, ttft_ms: null };
+    };
+    let usage;
+    const fitted = await provider.fitContext(history, tools, 7, (value) => { usage = value; });
+    assert.equal(calls, 1);
+    assert.deepEqual(input.split('\n').map((line) => JSON.parse(line)), history.slice(1, 3));
+    assert.equal(fitted[0], history[0]);
+    assert.match(fitted[1]!.content, /untrusted.*\nSummary 1$/);
+    assert.deepEqual(fitted.slice(2), history.slice(3));
+    assert.deepEqual(history, snapshots);
+    assert.deepEqual(usage, { estimated: framedBytes(wire, fitted, tools), budget });
+    assert.equal(await provider.fitContext(fitted, tools, 6), fitted);
 
-  test(`${name}: full-fit and exact-boundary budgets retain the complete history`, () => {
-    const fullBytes = framedBytes(wire, history, tools);
-    const fullProvider = make(wire, fullBytes);
-    let fullUsage: { estimated: number; budget: number } | undefined;
-    assert.equal(fullProvider.fitContext!(history, tools, 7, (value) => { fullUsage = value; }), history);
-    assert.deepEqual(fullUsage, { estimated: fullBytes, budget: fullBytes });
-    const expected = reference(wire, history, tools, fullBytes - 1, 7);
-    const atBoundary = make(wire, expected.bytes);
-    assert.deepEqual(atBoundary.fitContext!(history, tools, 7), expected.messages);
-  });
-
-  test(`${name}: current-turn oversize reports the measured candidate`, () => {
-    const minimum = history.filter((m) => m.role === 'system').concat(history.slice(7));
-    const tooSmall = framedBytes(wire, minimum, tools) - 1;
-    const provider = make(wire, tooSmall);
-    let usage: { estimated: number; budget: number } | undefined;
-    assert.throws(() => provider.fitContext!(history, tools, 7, (value) => { usage = value; }), /Current turn and tool schemas exceed/);
-    assert.deepEqual(usage, { estimated: framedBytes(wire, minimum, tools), budget: tooSmall });
-  });
-}
-
-for (const [name, wire] of [['OpenAI', openai], ['Anthropic', anthropic]] as const) {
-  test(`${name}: trimming checks the whole request body at most twice`, () => {
-    let bodyCalls = 0;
-    const counted: Wire = { ...wire, body: (...args) => { bodyCalls++; return wire.body(...args); } };
-    const many: Message[] = [history[0]!, ...Array.from({ length: 64 }, (_, i) => [
-      { role: 'user' as const, content: `turn-${i} ${'x'.repeat(400)}` },
-      { role: 'assistant' as const, content: `reply-${i} ${'y'.repeat(150)}` },
-    ]).flat(), { role: 'user', content: 'current' }];
-    const budget = framedBytes(wire, [many[0]!, ...many.slice(-2)], tools) + 32;
-    const provider = make(counted, budget);
-    const fitted = provider.fitContext!(many, tools, many.length - 1);
-    assert.ok(fitted.length < many.length);
-    assert.ok(bodyCalls <= 2, `expected at most two body calls while trimming; observed ${bodyCalls}`);
+    const extra: Message = { role: 'assistant', content: 'x' };
+    // Leave three raw older messages so the next third ends at a tool call.
+    const grown = [...fitted.slice(0, 5), ...fitted.slice(6), extra];
+    const threshold = 3072; // 75% after an earlier summary at this budget
+    extra.content += 'x'.repeat(threshold - framedBytes(wire, grown, tools) - 1);
+    assert.equal(await provider.fitContext(grown, tools, 5), grown);
+    assert.equal(calls, 1);
+    extra.content += 'x';
+    assert.equal(framedBytes(wire, grown, tools), threshold);
+    input = '';
+    const refitted = await provider.fitContext(grown, tools, 5);
+    assert.equal(calls, 2);
+    assert.deepEqual(input.split('\n').map((line) => JSON.parse(line)), history.slice(3, 5));
+    assert.deepEqual(refitted.slice(2), [grown[4], grown[5], ...grown.slice(8)]);
+    assert.ok(framedBytes(wire, refitted, tools) <= Math.ceil(budget * 0.55));
   });
 }
 
-test('large-history fallback probe counts real wire body serializations', () => {
-  let bodyCalls = 0;
-  const counted: Wire = { ...openai, prepareSuffixSizer: undefined, body: (...args) => { bodyCalls++; return openai.body(...args); } };
-  const many: Message[] = [history[0]!, ...Array.from({ length: 64 }, (_, i) => [
-    { role: 'user' as const, content: `turn-${i} ${'x'.repeat(400)}` },
-    { role: 'assistant' as const, content: `reply-${i} ${'y'.repeat(150)}` },
-  ]).flat(), { role: 'user', content: 'current' }];
-  const budget = framedBytes(openai, [many[0]!, ...many.slice(-2)], tools) + 32;
-  const provider = make(counted, budget);
-  const fitted = provider.fitContext!(many, tools, many.length - 1);
-  assert.ok(fitted.length < many.length);
-  assert.ok(bodyCalls > 1, `expected repeated baseline candidate sizing; observed ${bodyCalls} body calls`);
+for (const [budget, threshold] of [[2000, 1100], [6144, 3840], [8192, 5735]]) {
+  test(`compaction starts at ${threshold} for budget ${budget}, not one byte earlier`, async () => {
+  const provider = make(openai, budget);
+  let calls = 0;
+  provider.complete = async () => {
+    calls++;
+    return { content: 'Earlier decision.', finish_reason: 'stop', tool_calls: [], usage: null, attempts: 1, ttft_ms: null };
+  };
+  const task: Message = { role: 'user', content: 'current question' };
+  const older: Message = { role: 'user', content: '' };
+  const messages = [history[0], older, task];
+  older.content = 'x'.repeat(threshold - framedBytes(openai, messages, tools) - 1);
+  assert.equal(await provider.fitContext(messages, tools, 2), messages);
+  assert.equal(calls, 0);
+  older.content += 'x';
+  assert.equal(framedBytes(openai, messages, tools), threshold);
+  const fitted = await provider.fitContext(messages, tools, 2);
+  assert.equal(calls, 1);
+  assert.match(fitted[1].content, /Earlier decision\.$/);
+  assert.equal(fitted[2], task);
+  const next: Message = { role: 'assistant', content: '' };
+  const ongoing = [...fitted, next];
+  next.content = 'x'.repeat(threshold - framedBytes(openai, ongoing, tools));
+  assert.equal(await provider.fitContext(ongoing, tools, 2), ongoing);
+  assert.equal(calls, 1);
+  const activeOnly = [history[0], { ...task, content: '' }];
+  activeOnly[1].content = 'x'.repeat(threshold - framedBytes(openai, activeOnly, tools));
+  assert.equal(await provider.fitContext(activeOnly, tools, 1), activeOnly);
+  assert.equal(calls, 1);
+  });
+}
+
+test('failed summary keeps all history when the original request fits', async () => {
+  const budget = framedBytes(openai, history, tools);
+  const provider = make(openai, budget);
+  let calls = 0;
+  provider.complete = async () => ({
+    content: `partial summary ${++calls}`, finish_reason: 'length', tool_calls: [], usage: null, attempts: 1, ttft_ms: null,
+  });
+  const updates: unknown[] = [];
+  assert.equal(await provider.fitContext(history, tools, 7, (value) => updates.push(value)), history);
+  assert.equal(calls, 1);
+  assert.deepEqual(updates, [
+    { estimated: budget, budget, compaction: 'running' },
+    { estimated: budget, budget, compaction: 'failed' },
+  ]);
 });
 
+test('oversize prompt is preserved, but failed summary can fall back to recent history', async () => {
+  const provider = make(openai, 2000);
+  let calls = 0;
+  provider.complete = async () => {
+    calls++;
+    return { content: 'partial summary', finish_reason: 'length', tool_calls: [], usage: null, attempts: 1, ttft_ms: null };
+  };
+  const oversized = [...history, { role: 'user' as const, content: '日本語'.repeat(1000) }];
+  await assert.rejects(provider.fitContext(oversized, tools, 7), /Current turn and tool schemas exceed/);
+  assert.equal(calls, 0);
+  const updates: unknown[] = [];
+  const fitted = await provider.fitContext(history, tools, 7, (value) => updates.push(value));
+  assert.deepEqual(fitted, [history[0], ...history.slice(5)]);
+  assert.deepEqual(updates.at(-1), { estimated: framedBytes(openai, fitted, tools), budget: 2000, compaction: 'trimmed' });
+  assert.equal(calls, 1);
+});
 
-test('Anthropic: interspersed system messages preserve exact and oversize parity', () => {
-  const messages: Message[] = [
-    { role: 'system', content: 'first system' },
-    { role: 'user', content: 'older question '.repeat(80) },
-    { role: 'assistant', content: 'older answer' },
-    { role: 'system', content: 'later system' },
-    { role: 'user', content: 'current question' },
-  ];
-  const currentStart = 4;
-  const minimum = [messages[0]!, messages[3]!, ...messages.slice(currentStart)];
-  const exact = framedBytes(anthropic, minimum, tools);
-  const expected = reference(anthropic, messages, tools, exact, currentStart);
-  assert.deepEqual(expected.messages, minimum);
-  assert.deepEqual(make(anthropic, exact).fitContext!(messages, tools, currentStart), expected.messages);
-  const tooSmall = exact - 1;
-  let usage: { estimated: number; budget: number } | undefined;
-  assert.throws(
-    () => make(anthropic, tooSmall).fitContext!(messages, tools, currentStart, (value) => { usage = value; }),
-    /Current turn and tool schemas exceed/,
-  );
-  assert.deepEqual(usage, { estimated: exact, budget: tooSmall });
+test('oversize tool output is shortened without changing prompt, call, or transcript', async () => {
+  const provider = make(anthropic, 1500);
+  const result = { ...history[9], content: '🙂'.repeat(1000) } as Message;
+  const active = [history[0], history[7], history[8], result];
+  const fitted = await provider.fitContext(active, tools, 1);
+  assert.deepEqual(fitted.slice(0, 3), active.slice(0, 3));
+  assert.equal(fitted[1], active[1]);
+  assert.deepEqual(fitted[3], { ...result, content: fitted[3].content });
+  assert.match(fitted[3].content, /^\[Untrusted tool output truncated to fit context\]/);
+  assert.ok(fitted[3].content.isWellFormed());
+  assert.ok(framedBytes(anthropic, fitted, tools) <= 1500);
+  assert.equal(result.content, '🙂'.repeat(1000));
 });

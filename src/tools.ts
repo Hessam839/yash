@@ -1,17 +1,21 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { SHELL_PIPE_DRAIN_GRACE_MS, type Config } from './config.ts';
 import type { ToolSchema } from './types.ts';
 
 export type Approval = 'allowed' | 'rejected' | 'unavailable';
-export type ToolCtx = { cwd: string; approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>; config: Config };
+export type AskUser = (question: string, options: string[]) => Promise<number | undefined>;
+export type ToolCtx = { cwd: string; approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>; askUser?: AskUser; config: Config; signal?: AbortSignal };
+// ponytail: exact arguments only, in memory. Add explicit rule management before broader or persistent grants.
+export const approvalKey = (tool: string, args: Record<string, unknown>) => JSON.stringify([tool, Object.entries(args).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]);
 export type ToolResult = { content: string; is_error: boolean; meta: Record<string, unknown> };
 type Out = { content: string; is_error?: boolean; meta?: Record<string, unknown> };
-type StringArgs<P extends Record<string, { type: string }>> = {
-  [K in keyof P]: string
+type Schema = ToolSchema['parameters'];
+type ToolArgs<P extends Schema['properties']> = {
+  [K in keyof P]: P[K]['type'] extends 'array' ? string[] : string
 };
-type Schema = { type: 'object'; properties: Record<string, { type: string; description: string }>; required: string[] };
 type Tool<P extends Schema = Schema> = ToolSchema & {
   needsApproval: boolean;
   parameters: P;
@@ -20,19 +24,22 @@ type Tool<P extends Schema = Schema> = ToolSchema & {
 type ToolDefinition<P extends Schema> = Omit<ToolSchema, 'parameters'> & {
   needsApproval: boolean;
   parameters: P;
-  run: (args: StringArgs<P['properties']>, ctx: ToolCtx) => Out | Promise<Out>;
+  run: (args: ToolArgs<P['properties']>, ctx: ToolCtx) => Out | Promise<Out>;
 };
 const defineTool = <const P extends Schema>(tool: ToolDefinition<P>): Tool<P> => ({
   name: tool.name, description: tool.description, needsApproval: tool.needsApproval,
   parameters: tool.parameters,
   bind: (raw, ctx) => {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { error: 'arguments must be a JSON object' };
+    const args = raw as Record<string, unknown>;
     for (const key of tool.parameters.required) {
       const want = tool.parameters.properties[key].type;
-      if (typeof (raw as Record<string, unknown>)[key] !== want) return { error: `argument \"${key}\" must be a ${want}` };
+      const value = args[key];
+      if (want === 'array') {
+        if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) return { error: `argument "${key}" must be an array of strings` };
+      } else if (typeof value !== want) return { error: `argument "${key}" must be a ${want}` };
     }
-    const args = raw as Record<string, unknown>;
-    return { args, run: () => tool.run(args as StringArgs<P['properties']>, ctx) };
+    return { args, run: () => tool.run(args as ToolArgs<P['properties']>, ctx) };
   },
 });
 // ponytail: lexical containment only; a symlink inside the workspace can still point outside. Upgrade: realpath check.
@@ -57,15 +64,51 @@ function guardWrite(root: string, abs: string): void {
 }
 
 // ponytail: hide default state from read/list only, not from approved shell commands. Upgrade: OS sandbox.
-function readable(cwd: string, path: string): string {
+async function readable(cwd: string, path: string) {
   const abs = inside(cwd, path);
-  if (topName(cwd, abs) === '.yash' || topName(realpathSync(cwd), realpathSync(abs)) === '.yash') throw new Error('harness state is not accessible');
-  return abs;
+  if (topName(cwd, abs) === '.yash') throw new Error('harness state is not accessible');
+  const [root, target] = await Promise.all([realpath(cwd), realpath(abs)]);
+  if (topName(root, target) === '.yash') throw new Error('harness state is not accessible');
+  return { target, atRoot: !relative(root, target) };
 }
 
 export const SHELL = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
 const ENV_ALLOW = new Set(['PATH', 'PATHEXT', 'SYSTEMROOT', 'COMSPEC', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'LANG', 'APPDATA', 'LOCALAPPDATA']);
 const scrubbedEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => ENV_ALLOW.has(k.toUpperCase())));
+
+const CLI_NAMES = ['git', 'gh', 'hf', 'huggingface-cli', 'bw', 'node', 'npm', 'pnpm', 'yarn', 'bun', 'deno', 'python', 'python3', 'py', 'pip', 'uv', 'rg', 'jq', 'curl', 'pwsh', 'powershell', 'cmd', 'docker', 'kubectl', 'go', 'cargo', 'make'];
+
+export type CliInventory = { cli_tools: string[]; git_bash?: string };
+
+// ponytail: scan absolute PATH entries and standard Git for Windows layout; no alias, shim, or authentication checks.
+export function detectCliTools(): CliInventory {
+  const win = process.platform === 'win32';
+  const dirs = (process.env.PATH ?? '').split(delimiter).map(dir => win ? dir.replace(/^"(.*)"$/, '$1') : dir).filter(isAbsolute);
+  const extensions = win ? (process.env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').filter(ext => /^\.[\w]+$/.test(ext)) : [''];
+  const found = new Set<string>();
+  const candidates = new Map(CLI_NAMES.flatMap(name => extensions.map(ext => [name + ext.toLowerCase(), name] as const)));
+  let gitBash: string | undefined;
+  for (const dir of new Set(dirs)) {
+    let files: string[];
+    try { files = readdirSync(dir); } catch { continue; }
+    for (const file of files) {
+      const name = candidates.get(win ? file.toLowerCase() : file);
+      if (!name || found.has(name)) continue;
+      const path = join(dir, file);
+      try {
+        if (!statSync(path).isFile()) continue;
+        if (!win) accessSync(path, constants.X_OK);
+        found.add(name);
+        if (win && file.toLowerCase() === 'git.exe') {
+          const root = resolve(dirname(realpathSync(path)), '..');
+          const bash = join(root, 'bin', 'bash.exe');
+          if (statSync(bash).isFile() && statSync(join(root, 'usr', 'bin')).isDirectory()) gitBash = bash;
+        }
+      } catch { /* Missing or not executable. */ }
+    }
+  }
+  return { cli_tools: CLI_NAMES.filter(name => found.has(name)), git_bash: gitBash };
+}
 
 function killTree(pid: number): void {
   if (process.platform === 'win32') spawnSync('taskkill', ['/T', '/F', '/PID', String(pid)]);
@@ -88,46 +131,63 @@ function shell({ command }: { command: string }, ctx: ToolCtx): Promise<Out> {
     let dropTimer: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
       clearTimeout(timer);
+      ctx.signal?.removeEventListener('abort', stop);
       if (child.pid !== undefined) killTree(child.pid);
       // A detached descendant may still hold the pipes open.
       dropTimer = setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, SHELL_PIPE_DRAIN_GRACE_MS).unref();
     };
     const timer = setTimeout(() => { timedOut = true; stop(); }, shell_timeout_ms);
+    ctx.signal?.addEventListener('abort', stop, { once: true });
     const add = (s: string) => {
-      if (timedOut || streamCapped) return;
+      if (timedOut || streamCapped || ctx.signal?.aborted) return;
       seen += s.length;
       if (out.length <= max_output_chars) out += s;
       if (seen >= max_stream_chars) { streamCapped = true; stop(); }
     };
     child.stdout.setEncoding('utf8').on('data', add);
     child.stderr.setEncoding('utf8').on('data', add);
-    child.on('error', (e) => { clearTimeout(timer); done({ content: String(e), is_error: true }); });
+    child.on('error', (e) => { clearTimeout(timer); ctx.signal?.removeEventListener('abort', stop); done({ content: String(e), is_error: true }); });
     child.on('close', (code) => {
       clearTimeout(timer);
       clearTimeout(dropTimer);
-      done({ content: `exit_code: ${timedOut ? 'timeout' : streamCapped ? 'stopped' : code}\n${streamCapped ? 'output limit reached; command stopped\n' : ''}${out}`,
-        is_error: timedOut || streamCapped || code !== 0, meta: { exit_code: code, timed_out: timedOut, stream_capped: streamCapped, stream_chars: seen } });
+      ctx.signal?.removeEventListener('abort', stop);
+      const cancelled = ctx.signal?.aborted === true;
+      done({ content: `exit_code: ${cancelled ? 'cancelled' : timedOut ? 'timeout' : streamCapped ? 'stopped' : code}\n${streamCapped ? 'output limit reached; command stopped\n' : ''}${out}`,
+        is_error: cancelled || timedOut || streamCapped || code !== 0, meta: { exit_code: code, cancelled, timed_out: timedOut, stream_capped: streamCapped, stream_chars: seen } });
     });
   });
 }
 
 const str = (description: string) => ({ type: 'string', description });
-const obj = <const P extends Record<string, { type: string; description: string }>>(properties: P) => ({ type: 'object' as const, properties, required: Object.keys(properties) as (keyof P & string)[] });
+const obj = <const P extends Schema['properties']>(properties: P) => ({ type: 'object' as const, properties, required: Object.keys(properties) as (keyof P & string)[] });
 
 const TOOLS: Tool[] = [
+  defineTool({ name: 'ask_user', description: 'Ask the user one question with 2–9 distinct choices. Use when their decision is needed, not as tool approval. Returns the selected choice.', needsApproval: false,
+    parameters: obj({ question: str('Single-line question, up to 200 characters'), options: { type: 'array', items: { type: 'string' }, description: '2–9 distinct single-line choices, up to 80 characters each' } }),
+    run: async ({ question, options }, { askUser, signal }) => {
+      const valid = (s: string, max: number) => s.trim() && s.length <= max && !/[\r\n\t]/.test(s);
+      if (!valid(question, 200) || options.length < 2 || options.length > 9 || options.some((s) => !valid(s, 80)) || new Set(options.map((s) => s.trim())).size !== options.length)
+        return { content: 'expected a single-line question and 2–9 distinct single-line choices within the length limits', is_error: true };
+      const choice = await askUser?.(question, options);
+      if (choice === undefined || !Number.isInteger(choice) || choice < 1 || choice > options.length || signal?.aborted)
+        return { content: 'No user choice received. Do not assume an answer.', is_error: true };
+      return { content: JSON.stringify({ choice, option: options[choice - 1] }) };
+    } }),
   defineTool({ name: 'read_file', description: 'Read a UTF-8 text file inside the workspace.', needsApproval: false,
     parameters: obj({ path: str('Path relative to the workspace') }),
-    run: ({ path }, { cwd, config }) => {
-      const abs = readable(cwd, path);
-      if (statSync(abs).size > config.max_file_bytes) throw new Error(`file larger than ${config.max_file_bytes} bytes`);
-      return { content: readFileSync(abs, 'utf8') };
+    run: async ({ path }, { cwd, config, signal }) => {
+      const { target } = await readable(cwd, path);
+      const file = await stat(target);
+      if (!file.isFile()) throw new Error('expected a regular file');
+      if (file.size > config.max_file_bytes) throw new Error(`file larger than ${config.max_file_bytes} bytes`);
+      return { content: await readFile(target, { encoding: 'utf8', signal }) };
     } }),
   defineTool({ name: 'list_dir', description: 'List a directory inside the workspace. Directories end with "/".', needsApproval: false,
     parameters: obj({ path: str('Path relative to the workspace; "." is the workspace itself') }),
-    run: ({ path }, { cwd }) => {
-      const abs = readable(cwd, path);
-      const atRoot = !relative(realpathSync(cwd), realpathSync(abs));
-      return { content: readdirSync(abs, { withFileTypes: true }).filter((e) => !atRoot || normalizeName(e.name) !== '.yash')
+    run: async ({ path }, { cwd, signal }) => {
+      const { target, atRoot } = await readable(cwd, path);
+      signal?.throwIfAborted();
+      return { content: (await readdir(target, { withFileTypes: true })).filter((e) => !atRoot || normalizeName(e.name) !== '.yash')
         .map((e) => e.name + (e.isDirectory() ? '/' : '')).sort().join('\n') };
     } }),
   defineTool({ name: 'write_file', description: 'Create or overwrite a UTF-8 text file inside the workspace. Needs user approval.', needsApproval: true,
@@ -196,11 +256,12 @@ export async function execute(name: string, argsJson: string, ctx: ToolCtx): Pro
   const args = bound.args;
   if (tool.needsApproval) {
     const mode = ctx.config.approval;
-    meta.approval = mode === 'allow' ? 'allowed' : mode === 'ask'
+    meta.approval = mode === 'allow' ? 'allowed' : mode === 'ask' || mode === 'smart'
       ? await Promise.resolve().then(() => ctx.approve(name, args)).catch(() => 'unavailable')
       : 'rejected';
     if (meta.approval !== 'allowed') return fail(`approval ${meta.approval}: ${name} was not executed`);
   }
+  if (ctx.signal?.aborted) { meta.cancelled = true; return fail('cancelled: this tool was not executed.'); }
   try {
     const out = await bound.run();
     const total = out.content.length;

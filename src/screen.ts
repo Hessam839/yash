@@ -4,9 +4,16 @@ import { visible } from './text.ts';
 export type Tone = 'plain' | 'dim' | 'tool' | 'ok' | 'error' | 'ask' | 'accent';
 export type Line = { text: string; tone: Tone };
 // top: index of first wrapped chat row shown; undefined follows newest output.
-export type View = { head: string; side: Line[]; summary: string; chat: Line[]; input: string; inputTone?: Tone; inputCursor?: number; hint: string; top?: number };
+export type View = { head: string; side: Line[]; summary: string; chat: Line[]; input: string; inputTone?: Tone; inputCursor?: number; hint: string; status?: string; top?: number };
 
 const SGR: Record<Tone, string> = { plain: '0', dim: '90', tool: '36', ok: '32', error: '31', ask: '33', accent: '1;36' };
+export const THEMES = {
+  Classic: SGR,
+  Ocean: { ...SGR, accent: '1;94', tool: '96', ok: '92' },
+  Ember: { ...SGR, accent: '1;33', tool: '93', ask: '95', error: '91' },
+  Mono: { plain: '0', dim: '2', tool: '4', ok: '1', error: '1;7', ask: '7', accent: '1;4' },
+};
+export type Theme = keyof typeof THEMES;
 export const SIDE_WIDTH = 30;
 export const WIDE_COLS = 80; // below this, collapse session panel to one row
 export const MIN_COLS = 40;
@@ -47,10 +54,11 @@ export function wrap(text: string, w: number): string[] {
 }
 
 const style = (sgr: string, s: string) => `\x1b[${sgr}m${s}\x1b[0m`;
-const paint = (tone: Tone, s: string) => style(SGR[tone], s);
+const painter = (theme: Theme) => (tone: Tone, s: string) => style(THEMES[theme][tone], s);
 
 // Overlay rows are painted after the frame. Cursor moves avoid slicing ANSI or wide text underneath.
-export function floatingBox(lines: string[], cols: number, rows: number): string {
+export function floatingBox(lines: string[], cols: number, rows: number, theme: Theme = 'Classic'): string {
+  const paint = painter(theme);
   if (cols < MIN_COLS || rows < MIN_ROWS) return '';
   const w = Math.min(cols - 4, 68);
   const x = Math.floor((cols - w) / 2) + 1;
@@ -66,7 +74,7 @@ const mainWidth = (cols: number) => Math.max(1, cols - (cols >= WIDE_COLS ? SIDE
 const rowsOf = (chat: Line[], cols: number) => chat.flatMap((l) => wrap(l.text, mainWidth(cols)).map((text) => ({ text, tone: l.tone })));
 
 /** Chat rows visible at this terminal size. */
-export const bodyRows = (cols: number, rows: number) => rows - (cols >= WIDE_COLS ? 1 : 2) - 3;
+export const bodyRows = (cols: number, rows: number) => rows - (cols >= WIDE_COLS ? 2 : 3) - 3;
 /** Number of wrapped chat rows, for scrolling. */
 export const chatRows = (chat: Line[], cols: number) => rowsOf(chat, cols).length;
 
@@ -91,7 +99,8 @@ export function composer(input: string, cols: number, cursor = input.length) {
 }
 
 /** One string per terminal row, each exactly `cols` cells wide once SGR codes are removed. */
-export function frame(v: View, cols: number, rows: number): string[] {
+export function frame(v: View, cols: number, rows: number, theme: Theme = 'Classic'): string[] {
+  const paint = painter(theme);
   if (cols < MIN_COLS || rows < MIN_ROWS)
     return Array.from({ length: rows }, (_, i) => fit(i ? '' : `terminal too small (need ${MIN_COLS}x${MIN_ROWS})`, cols));
 
@@ -100,6 +109,7 @@ export function frame(v: View, cols: number, rows: number): string[] {
   const brand = '  YASH  ';
   const out = [paint('accent', brand) + fit(inline(v.head), cols - width(brand))];
   if (!wide) out.push(paint('dim', fit(GUTTER + inline(v.summary), cols)));
+  out.push(paint('dim', wide ? '─'.repeat(cols - SIDE_WIDTH - 1) + '┬' + '─'.repeat(SIDE_WIDTH) : '─'.repeat(cols)));
 
   const body = bodyRows(cols, rows);
   const all = rowsOf(v.chat, cols);
@@ -120,6 +130,6 @@ export function frame(v: View, cols: number, rows: number): string[] {
     out.push(main + paint('dim', '│') + side);
   }
 
-  out.push(paint('dim', '─'.repeat(cols)), paint(v.inputTone ?? 'plain', fit(composer(v.input, cols, v.inputCursor).text, cols)), paint('dim', fit(GUTTER + inline(v.hint), cols)));
+  out.push(paint('dim', v.status ? fit(GUTTER + inline(v.status), cols) : '─'.repeat(cols)), paint(v.inputTone ?? 'plain', fit(composer(v.input, cols, v.inputCursor).text, cols)), paint('dim', fit(GUTTER + inline(v.hint), cols)));
   return out;
 }

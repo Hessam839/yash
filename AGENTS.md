@@ -13,6 +13,7 @@ node src/cli.ts run "create a hello file" --script examples/demo.script.json --y
 - `arguments` اگر رشته باشد همان‌طور فرستاده می‌شود (برای آزمون JSON خراب).
 - `--json`: روی stdout فقط یک خط JSON: `{"session_id","reason","detail","steps","text"}`. بدون `--json` متن مدل روی stdout استریم می‌شود و بقیه روی stderr.
 - `--yes`: حالت `approval` را روی `allow` می‌گذارد و `write_file`، `edit_file` و `run_shell` خودکار تأیید می‌شوند. در حالت پیش‌فرض `ask`، بدون ترمینال این ابزارها رد می‌شوند (`approval unavailable`).
+- `ask_user` برای انتخاب شماره‌دار کاربر است، نه مجوز اجرای ابزار. گزینهٔ `2` در منوی تأیید فقط همان ابزار و آرگومان‌های دقیق را تا تعویض نشست، تنظیم حالت تأیید یا خروج مجاز می‌کند.
 
 ## کد خروج
 
@@ -67,7 +68,7 @@ node src/cli.ts config                                      # کانفیگ مؤ�
 | `max_attempts` | 3 | تلاش provider برای هر درخواست |
 | `request_timeout_ms` | 300000 | مهلت هر درخواست به مدل |
 | `provider_name` | `""` | نام نمایشی provider؛ مقدار خالی یعنی نام پروتکل |
-| `approval` | `"ask"` | سیاست آغازین: `ask`، `allow` یا `disable` |
+| `approval` | `"ask"` | سیاست آغازین: `ask`، `smart`، `allow` یا `disable` |
 | `model_context_windows` | `{}` | نگاشت شناسهٔ مدل به اندازهٔ پنجرهٔ context در صورت گزارش نشدن توسط provider |
 
 تنظیم‌های عددی صحیح و در بازهٔ ۱ تا ۲۱۴۷۴۸۳۶۴۷ هستند؛ اندازهٔ پنجرهٔ هر مدل حداقل ۲ است.

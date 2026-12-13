@@ -1,5 +1,7 @@
 # Spike 001: Persian text in a full-screen terminal UI (sketch C)
 
+Historical prototype, not current UI documentation. For current terminal behavior, see [YASH reference](../../docs/reference.md).
+
 Throwaway code. Question: can sketch C (two columns, Persian text) render correctly in the terminals on this machine (Windows 10 19045)?
 
 Run: `node spikes/001-tui-bidi/tui.ts --check` (layout self-check), `node spikes/001-tui-bidi/tui.ts probe` (measurement screen, needs a real terminal).

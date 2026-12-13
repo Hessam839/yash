@@ -89,7 +89,11 @@ test('anthropic: named SSE events become one reply; the request follows the Mess
         { type: 'tool_result', tool_use_id: 't2', content: 'malformed', is_error: true },
         { type: 'text', text: 'ادامه' }] },
     ]);
-    for (const key of ['temperature', 'top_p', 'top_k', 'thinking']) assert.equal(key in body, false, key);
+    for (const key of ['temperature', 'top_p', 'top_k', 'thinking', 'output_config']) assert.equal(key in body, false, key);
+    assert.deepEqual(anthropic.body({ ...DEFAULTS, reasoning_effort: 'high' }, [], []), {
+      model: '', max_tokens: DEFAULTS.max_tokens, stream: true, system: '', messages: [],
+      thinking: { type: 'adaptive' }, output_config: { effort: 'high' },
+    });
   });
 });
 

@@ -63,7 +63,8 @@ def smoke(work, tui):
             child.write('create a hello file\r')
         for tool in ('write_file', 'run_shell'):
             expect(rf'allow {tool}' if tui else rf'Allow {tool}')
-            child.write('y' if tui else 'y\r')
+            expect(r'\(1/2/3\)')
+            child.write('1' if tui else '1\r')
         expect(r'Created hello\.txt')
         if tui:
             child.setwinsize(18, 68)

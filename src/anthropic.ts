@@ -48,54 +48,13 @@ export const anthropic: Wire = {
   api: 'anthropic',
   path: '/messages',
   headers: (apiKey) => ({ 'x-api-key': apiKey, 'anthropic-version': ANTHROPIC_VERSION }),
-  // `thinking` is not sent: the model default applies, and several current models reject "disabled".
-  body: ({ model, max_tokens }, messages, tools) => ({
+  body: ({ model, max_tokens, reasoning_effort }, messages, tools) => ({
     model, max_tokens, stream: true,
+    ...(reasoning_effort ? { thinking: { type: 'adaptive' }, output_config: { effort: reasoning_effort } } : {}),
     system: messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n'),
     messages: toWire(messages),
-    tools: tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })),
+    ...(tools.length ? { tools: tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) } : {}),
   }),
-  prepareSuffixSizer(messages, envelopeBytes) {
-    const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
-    const systemBytes = Buffer.byteLength(JSON.stringify(system)) - 2; // envelope serializes system as an empty string
-    const wrappers = {
-      user: Buffer.byteLength(JSON.stringify({ role: 'user', content: [] })),
-      assistant: Buffer.byteLength(JSON.stringify({ role: 'assistant', content: [] })),
-    };
-    const suffixSystemBytes = new Array<number>(messages.length + 1);
-    suffixSystemBytes[messages.length] = 0;
-    const sizes = new Array<number>(messages.length + 1);
-    sizes[messages.length] = 0;
-    let scannedTo = messages.length;
-    let nextRole: 'user' | 'assistant' | undefined;
-    let messageBytes = 0;
-    let systemBytesInSuffix = 0;
-    const systemSeparatorBytes = Buffer.byteLength(JSON.stringify('\n\n')) - 2;
-    return (start: number) => {
-      while (scannedTo > start) {
-        const i = --scannedTo;
-        const m = messages[i]!;
-        if (m.role === 'system') {
-          systemBytesInSuffix += Buffer.byteLength(JSON.stringify(m.content)) - 2 + systemSeparatorBytes;
-        }
-        suffixSystemBytes[i] = systemBytesInSuffix;
-        const role = m.role === 'tool' ? 'user' : m.role;
-        if (role !== 'user' && role !== 'assistant') { sizes[i] = messageBytes; continue; }
-        const encoded = Array.from(blocksFor(m), (b) => JSON.stringify(b) ?? 'null');
-        if (!encoded.length) { sizes[i] = messageBytes; continue; }
-        const contentBytes = encoded.reduce((n, s) => n + Buffer.byteLength(s), 0) + encoded.length - 1;
-        if (role === nextRole) {
-          messageBytes += contentBytes + 1;
-        } else {
-          messageBytes += wrappers[role] + contentBytes;
-          if (nextRole !== undefined) messageBytes += 1;
-          nextRole = role;
-        }
-        sizes[i] = messageBytes;
-      }
-      return envelopeBytes + systemBytes + suffixSystemBytes[start]! + sizes[start]!;
-    };
-  },
   async read(events, onText, tick) {
     const blocks: any[] = [];
     const json: string[] = []; // partial tool input per block index

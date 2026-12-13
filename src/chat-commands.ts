@@ -23,7 +23,8 @@ export const CHAT_COMMANDS: readonly Command[] = [
   { name: '/sessions', summary: 'List workspace sessions', support: 'dispatch' },
   { name: '/load', summary: 'Load a workspace session', syntax: '/load <id-or-name>', support: 'dispatch' },
   { name: '/new', summary: 'Start a new session', support: 'dispatch' },
-  { name: '/approve', summary: 'Show or change approval mode', syntax: '/approve [ask|allow|disable]', support: 'dispatch' },
+  { name: '/approve', summary: 'Show or change approval mode', syntax: '/approve [ask|smart|allow|disable]', support: 'dispatch' },
+  { name: '/themes', summary: 'Choose a color theme', support: 'tui' },
   { name: '/model', summary: 'Choose a model', support: 'tui' },
   { name: '/commands', summary: 'Open the command menu', support: 'tui' },
   { name: '/exit', summary: 'Quit chat', support: 'dispatch' },
@@ -51,7 +52,7 @@ function latestTurn(events: EventRow[]): EventRow[] | undefined {
   const start = events.findLastIndex((e) => e.type === 'turn/start');
   if (start >= 0) return events.slice(start + 1);
 }
-const KNOWN_REASONS = new Set(['done', 'blocked', 'no_status', 'max_steps', 'stuck', 'length', 'provider_error', 'cancelled', 'interrupted']);
+const KNOWN_REASONS = new Set(['done', 'blocked', 'no_status', 'max_steps', 'stuck', 'length', 'provider_error', 'memory_error', 'cancelled', 'interrupted']);
 function summarize(events: EventRow[]): string {
   const turn = latestTurn(events);
   if (!turn) return 'Latest turn: not started\nTool errors: 0\nUnknown effects: 0';
