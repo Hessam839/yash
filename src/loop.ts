@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { Config } from './config.ts';
-import { join } from 'node:path';
 import { redact, type EventRow, type EventType, type Store } from './db.ts';
 import { persistAttachment } from './attachments.ts';
 import { loadMemory } from './memory.ts';

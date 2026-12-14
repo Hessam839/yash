@@ -136,7 +136,6 @@ if (!store) {
   const getProvider = () => provider ??= makeProvider();
   const cliTools = detectCliTools();
   let sessionId = flag.session;
-  const sessionCwd = cwd;
   if (sessionId) {
     const existing = store.session(sessionId);
     if (!existing) fail(T.noSession(visible(sessionId)));
@@ -196,7 +195,7 @@ if (!store) {
     controller = new AbortController();
     busy = true;
     const result = await runTurn({
-      store, provider: getProvider(), sessionId: sessionId!, cwd: sessionCwd, askUser, approve: (tool, args) => approve(tool, args, input), config, cliTools, runtimePaths: { configPath, dbPath }, signal: controller.signal,
+      store, provider: getProvider(), sessionId: sessionId!, cwd, askUser, approve: (tool, args) => approve(tool, args, input), config, cliTools, runtimePaths: { configPath, dbPath }, signal: controller.signal,
       // ponytail: escaped per piece; an escape split across two pieces still prints as text, never as a control
       onDelta: flag.json ? undefined : (t) => process.stdout.write(visible(t)),
       onEvent: flag.json ? undefined : (type, p) => {
@@ -219,7 +218,7 @@ if (!store) {
     process.exitCode = result.reason === 'done' ? 0 : 2;
   } else if (process.stdin.isTTY && process.stdout.isTTY && !flag.json) {
     process.off('SIGINT', interrupt); // raw mode delivers Ctrl+C as a key; the full-screen chat handles it
-    await runTui(process.stdin, process.stdout, { store, provider: provider ??= makeProvider(true), sessionId: sessionId!, cwd: sessionCwd, config, cliTools, runtimePaths: { configPath, dbPath } });
+    await runTui(process.stdin, process.stdout, { store, provider: provider ??= makeProvider(true), sessionId: sessionId!, cwd, config, cliTools, runtimePaths: { configPath, dbPath } });
   } else {
     process.stderr.write(banner);
     rl = createInterface({ input: process.stdin, output: process.stderr }).on('SIGINT', interrupt);
@@ -234,7 +233,7 @@ if (!store) {
         process.stderr.write('Attachments require interactive chat.\n');
         continue;
       }
-      const fileCommand = attachmentCommand(line, sessionCwd, attached);
+      const fileCommand = attachmentCommand(line, cwd, attached);
       if (fileCommand) {
         attached = fileCommand.pending;
         process.stderr.write(visible(fileCommand.message) + '\n');

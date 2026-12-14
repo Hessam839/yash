@@ -33,6 +33,7 @@ export const width = (s: string) => [...s.replace(ZERO_WIDTH, '')].length;
 
 /** Pads or cuts to exactly w cells; a cut ends in an ellipsis. */
 export function fit(s: string, w: number): string {
+  if (w <= 0) return '';
   if (width(s) <= w) return s + ' '.repeat(w - width(s));
   let out = '';
   for (const c of s) {

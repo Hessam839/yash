@@ -27,5 +27,5 @@ export function sessionMetrics(store: Store, sessionId: string) {
     WHERE session_id = ? AND type = 'turn/end' GROUP BY 1`).all(sessionId) as { reason: string; n: number }[];
   const tools = store.db.prepare(`SELECT ${j('name')} AS name, COUNT(*) AS calls, SUM(${j('is_error')}) AS errors, SUM(${j('duration_ms')}) AS ms
     FROM events WHERE session_id = ? AND type = 'tool/result' GROUP BY 1 ORDER BY 1`).all(sessionId);
-  return { session_id: sessionId, ...totals, end_reasons: Object.fromEntries(reasons.map((r) => [r.reason, r.n])), tools: tools.map((t) => ({ ...t })) };
+  return { session_id: sessionId, ...totals, end_reasons: Object.fromEntries(reasons.map((r) => [r.reason, r.n])), tools: tools.map((t) => ({ ...t })) }; // plain objects: SQLite rows have a null prototype
 }

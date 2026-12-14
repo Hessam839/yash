@@ -47,6 +47,21 @@ async function* sse(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
   }
 }
 
+// Reads an error body only up to about `max` characters, so a hostile or broken server cannot exhaust memory.
+async function head(res: Response, max: number): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return '';
+  const decoder = new TextDecoder();
+  let text = '';
+  while (text.length < max) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    text += decoder.decode(value, { stream: true });
+  }
+  await reader.cancel().catch(() => {});
+  return text;
+}
+
 // Streaming HTTP provider. Retry, timeout and SSE framing are shared; the wire decides the protocol.
 export class HttpProvider implements Provider {
   get model() { return this.config.model; }
@@ -302,7 +317,7 @@ export class HttpProvider implements Provider {
       throw new ProviderError(0, `network: ${message(e)}`);
     }
     if (!res.ok || !res.body) {
-      const body = await res.text(); // a proxy may echo the request: the key must not reach the log through an error
+      const body = await head(res, 4096); // a proxy may echo the request: the key must not reach the log through an error
       throw new ProviderError(res.status, `HTTP ${res.status}: ${(this.apiKey ? body.replaceAll(this.apiKey, '[REDACTED]') : body).slice(0, 300)}`, res.headers);
     }
 

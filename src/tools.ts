@@ -1,6 +1,6 @@
-import { accessSync, chmodSync, constants, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { readFile, readdir, realpath, stat } from 'node:fs/promises';
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { accessSync, chmodSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { SHELL_PIPE_DRAIN_GRACE_MS, type Config } from './config.ts';
 import type { ToolSchema } from './types.ts';
@@ -43,7 +43,6 @@ const defineTool = <const P extends Schema>(tool: ToolDefinition<P>): Tool<P> =>
     return { args, run: () => tool.run(args as ToolArgs<P['properties']>, ctx) };
   },
 });
-// ponytail: lexical containment only; a symlink inside the workspace can still point outside. Upgrade: realpath check.
 function inside(root: string, p: string): string {
   if (!p || p.includes('\0')) throw new Error('invalid path');
   if (p.split(/[\\/]/).some((part) => /^(?:CON|NUL|AUX|PRN|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:[.:]|$)/i.test(part))) throw new Error('Windows device name is not allowed');
@@ -64,11 +63,32 @@ function guardWrite(root: string, abs: string): void {
   if (top === '.git' || top === '.yash' || top === 'yash.config.json' || /~\d/.test(top)) throw new Error(`writing to ${top} is not allowed`);
 }
 
+// Resolves symlinks in every existing part of a path, so a link cannot aim a read or write outside the workspace or into guarded state.
+function realPath(p: string, depth = 0): string {
+  if (depth > 32) throw new Error('too many symbolic links');
+  const stat = lstatSync(p, { throwIfNoEntry: false });
+  if (stat?.isSymbolicLink()) return realPath(resolve(dirname(p), readlinkSync(p)), depth + 1);
+  if (stat) return realpathSync(p);
+  const parent = dirname(p);
+  return parent === p ? p : join(realPath(parent, depth), basename(p));
+}
+
+// Every write and edit resolves its target here: after symlinks, it must stay inside the resolved workspace and outside guarded names.
+function writeTarget(cwd: string, path: string): string {
+  const abs = inside(cwd, path);
+  guardWrite(cwd, abs);
+  const root = realPath(cwd);
+  const target = inside(root, realPath(abs));
+  guardWrite(root, target);
+  return target;
+}
+
 // ponytail: hide default state from read/list only, not from approved shell commands. Upgrade: OS sandbox.
-async function readable(cwd: string, path: string) {
+function readable(cwd: string, path: string) {
   const abs = inside(cwd, path);
   if (topName(cwd, abs) === '.yash') throw new Error('harness state is not accessible');
-  const [root, target] = await Promise.all([realpath(cwd), realpath(abs)]);
+  const root = realPath(cwd);
+  const target = inside(root, realPath(abs));
   if (topName(root, target) === '.yash') throw new Error('harness state is not accessible');
   return { target, atRoot: !relative(root, target) };
 }
@@ -183,7 +203,7 @@ const TOOLS: Tool[] = [
   defineTool({ name: 'read_file', description: 'Read a UTF-8 text file inside the workspace.', needsApproval: false,
     parameters: obj({ path: str('Path relative to the workspace') }),
     run: async ({ path }, { cwd, config, signal }) => {
-      const { target } = await readable(cwd, path);
+      const { target } = readable(cwd, path);
       const file = await stat(target);
       if (!file.isFile()) throw new Error('expected a regular file');
       if (file.size > config.max_file_bytes) throw new Error(`file larger than ${config.max_file_bytes} bytes`);
@@ -192,7 +212,7 @@ const TOOLS: Tool[] = [
   defineTool({ name: 'list_dir', description: 'List a directory inside the workspace. Directories end with "/".', needsApproval: false,
     parameters: obj({ path: str('Path relative to the workspace; "." is the workspace itself') }),
     run: async ({ path }, { cwd, signal }) => {
-      const { target, atRoot } = await readable(cwd, path);
+      const { target, atRoot } = readable(cwd, path);
       signal?.throwIfAborted();
       return { content: (await readdir(target, { withFileTypes: true })).filter((e) => !atRoot || normalizeName(e.name) !== '.yash')
         .map((e) => e.name + (e.isDirectory() ? '/' : '')).sort().join('\n') };
@@ -202,10 +222,9 @@ const TOOLS: Tool[] = [
     run: ({ path, content }, { cwd, config }) => {
       const bytes = Buffer.byteLength(content);
       if (bytes > config.max_file_bytes) throw new Error(`file larger than ${config.max_file_bytes} bytes`);
-      const abs = inside(cwd, path);
-      guardWrite(cwd, abs);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, content, 'utf8');
+      const target = writeTarget(cwd, path);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, content, 'utf8');
       return { content: `wrote ${bytes} bytes to ${path}` };
     } }),
   defineTool({ name: 'run_shell', needsApproval: true,
@@ -217,11 +236,7 @@ const TOOLS: Tool[] = [
     run: ({ path, old_text, new_text }, { cwd, config }) => {
       if (isAbsolute(path) || (SHELL === 'cmd.exe' && path.includes(':'))) throw new Error('expected a relative file path');
       if (!old_text) throw new Error('old_text must not be empty');
-      const abs = inside(cwd, path);
-      guardWrite(cwd, abs);
-      const root = realpathSync(cwd);
-      const target = inside(root, realpathSync(abs));
-      guardWrite(root, target);
+      const target = writeTarget(cwd, path);
       const before = statSync(target, { bigint: true });
       if (!before.isFile()) throw new Error('expected a regular file');
       const tooLarge = `file larger than ${config.max_file_bytes} bytes`;

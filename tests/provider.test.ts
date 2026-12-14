@@ -83,6 +83,10 @@ test('provider: retries 500, never retries 401, and a cut stream is "incomplete"
     await assert.rejects(make(baseUrl, { max_attempts: 2 }).complete([], [], () => {}), /HTTP 503/);
     assert.equal(bodies.length, 2); // max_attempts comes from the config
   });
+  await withServer((res) => void res.writeHead(400).end('x'.repeat(5_000_000)), async (baseUrl) => {
+    const err = await make(baseUrl, { max_attempts: 1 }).complete([], [], () => {}).catch((e: unknown) => e);
+    assert.ok(err instanceof ProviderError && err.message.length < 400, 'error body must be capped');
+  });
   await withServer((res) => void res.writeHead(401).end('no'), async (baseUrl, bodies) => {
     const p = make(baseUrl);
     await assert.rejects(p.complete([], [], () => {}), (e: unknown) => e instanceof ProviderError && e.status === 401);

@@ -7,10 +7,53 @@ import { DEFAULTS } from '../src/config.ts';
 import { Store } from '../src/db.ts';
 import { showDate, visible } from '../src/text.ts';
 import { sessionMetrics } from '../src/metrics.ts';
+import { fit } from '../src/screen.ts';
 import { execute, type ToolCtx } from '../src/tools.ts';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'yash-'));
 const ctx = (cwd: string, answer: 'allowed' | 'rejected' | 'unavailable' = 'allowed'): ToolCtx => ({ cwd, approve: async () => answer, config: DEFAULTS });
+
+test('tools: symlinks cannot aim reads or writes outside the workspace or into guarded state', async () => {
+  const cwd = tmp();
+  const outside = tmp();
+  writeFileSync(join(outside, 'secret.txt'), 'top secret');
+  writeFileSync(join(cwd, 'a.txt'), 'inside');
+  mkdirSync(join(cwd, '.git'));
+  // Junctions need no privilege on Windows; file symlinks may, so those cases run only when the OS allows them.
+  symlinkSync(outside, join(cwd, 'out'), 'junction');
+  symlinkSync(join(cwd, '.git'), join(cwd, 'git'), 'junction');
+  let fileLinks = true;
+  try {
+    symlinkSync(join(outside, 'secret.txt'), join(cwd, 'link.txt'), 'file');
+    symlinkSync(join(cwd, 'a.txt'), join(cwd, 'in.txt'), 'file');
+    symlinkSync(join(outside, 'new.txt'), join(cwd, 'dangling.txt'), 'file');
+  } catch { fileLinks = false; }
+
+  const denied: [string, string][] = [
+    ['list_dir', '{"path":"out"}'],
+    ['write_file', '{"path":"out/new.txt","content":"x"}'],
+    ['write_file', '{"path":"git/config","content":"x"}'],
+    ['edit_file', '{"path":"out/secret.txt","old_text":"top","new_text":"x"}'],
+  ];
+  if (fileLinks) denied.push(
+    ['read_file', '{"path":"link.txt"}'],
+    ['write_file', '{"path":"link.txt","content":"x"}'],
+    ['write_file', '{"path":"dangling.txt","content":"x"}'],
+    ['edit_file', '{"path":"link.txt","old_text":"top","new_text":"x"}'],
+  );
+  for (const [tool, args] of denied) {
+    assert.equal((await execute(tool, args, ctx(cwd))).is_error, true, `${tool} ${args}`);
+  }
+  if (fileLinks) assert.equal((await execute('read_file', '{"path":"in.txt"}', ctx(cwd))).content, 'inside');
+  assert.equal(readFileSync(join(outside, 'secret.txt'), 'utf8'), 'top secret');
+  assert.equal(existsSync(join(outside, 'new.txt')), false);
+});
+
+test('screen: fit handles zero and tiny widths without throwing', () => {
+  assert.equal(fit('abc', 0), '');
+  assert.equal(fit('abc', -3), '');
+  assert.equal(fit('abc', 2), 'a…');
+});
 
 test('db: seq is contiguous from 0 per session and Persian payload round-trips', () => {
   const store = new Store(':memory:');
