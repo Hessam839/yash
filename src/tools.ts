@@ -9,7 +9,7 @@ import { callFunction, callMcp, readSkill } from './registrations.ts';
 
 export type Approval = 'allowed' | 'rejected' | 'unavailable';
 export type AskUser = (question: string, options: string[]) => Promise<number | undefined>;
-export type ToolCtx = { cwd: string; approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>; askUser?: AskUser; config: Config; signal?: AbortSignal; loadCapabilities?: (names: string[]) => void; editFileDisclosed?: boolean; runCodeMode?: (code: string) => Promise<Out> };
+export type ToolCtx = { cwd: string; approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>; askUser?: AskUser; config: Config; signal?: AbortSignal; loadCapabilities?: (names: string[]) => void; editFileDisclosed?: boolean; runCodeMode?: (code: string) => Promise<Out>; checks?: { output?: string }; patchDisclosed?: boolean };
 // ponytail: exact arguments only, in memory. Add explicit rule management before broader or persistent grants.
 export const approvalKey = (tool: string, args: Record<string, unknown>) => JSON.stringify([tool, Object.entries(args).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]);
 export function approvalLabel(config: Config, tool: string): string {
@@ -145,13 +145,13 @@ function killTree(pid: number): void {
   else try { process.kill(-pid, 'SIGKILL'); } catch { /* already gone */ }
 }
 
-function shell({ command }: { command: string }, ctx: ToolCtx): Promise<Out> {
+function shell({ command }: { command: string }, ctx: ToolCtx, capture?: (output: string) => void): Promise<Out> {
   const { max_command_chars } = ctx.config;
   if (command.length > max_command_chars) throw new Error(`command longer than ${max_command_chars} chars; write a script file instead`);
   const win = SHELL === 'cmd.exe';
   const shellPath = win && process.env.SystemRoot ? resolve(process.env.SystemRoot, 'System32', SHELL) : SHELL;
   // chcp 65001 makes cmd.exe builtins emit UTF-8 so Persian output survives.
-  return runProcess(win ? `chcp 65001>nul && ${command}` : command, [], shellPath, ctx);
+  return runProcess(win ? `chcp 65001>nul && ${command}` : command, [], shellPath, ctx, undefined, capture);
 }
 
 function runNode({ code }: { code: string }, ctx: ToolCtx): Promise<Out> {
@@ -163,7 +163,7 @@ function runNode({ code }: { code: string }, ctx: ToolCtx): Promise<Out> {
   return runProcess(node, ['--input-type=commonjs', '-'], false, ctx, code);
 }
 
-function runProcess(command: string, args: string[], shell: string | false, ctx: ToolCtx, input?: string): Promise<Out> {
+function runProcess(command: string, args: string[], shell: string | false, ctx: ToolCtx, input?: string, capture?: (output: string) => void): Promise<Out> {
   const { max_output_chars, max_stream_chars, shell_timeout_ms } = ctx.config;
   return new Promise((done) => {
     const child = spawn(command, args, { cwd: ctx.cwd, shell, env: scrubbedEnv(), windowsHide: true,
@@ -186,7 +186,9 @@ function runProcess(command: string, args: string[], shell: string | false, ctx:
     const add = (s: string) => {
       if (timedOut || streamCapped || ctx.signal?.aborted) return;
       seen += s.length;
-      if (out.length <= max_output_chars) out += s;
+      const limit = capture ? max_stream_chars : max_output_chars;
+      if (capture) out += s.slice(0, Math.max(0, limit - out.length));
+      else if (out.length <= limit) out += s;
       if (seen >= max_stream_chars) { streamCapped = true; stop(); }
     };
     let inputError: Error | undefined;
@@ -200,7 +202,8 @@ function runProcess(command: string, args: string[], shell: string | false, ctx:
       ctx.signal?.removeEventListener('abort', stop);
       const cancelled = ctx.signal?.aborted === true;
       const inputFailed = !cancelled && !timedOut && !streamCapped && inputError;
-      done({ content: `exit_code: ${cancelled ? 'cancelled' : timedOut ? 'timeout' : streamCapped ? 'stopped' : code}\n${streamCapped ? 'output limit reached; command stopped\n' : ''}${inputFailed ? `could not send code to Node.js: ${inputFailed.message}\n` : ''}${out}`,
+      capture?.(out);
+      done({ content: `exit_code: ${cancelled ? 'cancelled' : timedOut ? 'timeout' : streamCapped ? 'stopped' : code}\n${streamCapped ? 'output limit reached; command stopped\n' : ''}${inputFailed ? `could not send code to Node.js: ${inputFailed.message}\n` : ''}${capture ? '' : out}`,
         is_error: cancelled || timedOut || streamCapped || !!inputFailed || code !== 0, meta: { exit_code: code, cancelled, timed_out: timedOut, stream_capped: streamCapped, stream_chars: seen } });
     });
   });
@@ -209,16 +212,16 @@ function runProcess(command: string, args: string[], shell: string | false, ctx:
 const str = (description: string) => ({ type: 'string', description });
 const obj = <const P extends Schema['properties']>(properties: P) => ({ type: 'object' as const, properties, required: Object.keys(properties) as (keyof P & string)[] });
 
-export const DEFERRED_TOOLS = new Set(['run_shell', 'run_node', 'update_memory', 'knowledge_memory', 'code_mode']);
+export const DEFERRED_TOOLS = new Set(['run_shell', 'run_node', 'update_memory', 'knowledge_memory', 'code_mode', 'git_diff', 'run_checks']);
 export const needsStorageConfirmation = (name: string, args: Record<string, unknown>) =>
   name === 'update_memory' || (name === 'knowledge_memory' && (args.operation === 'write' || args.operation === 'clear'));
-const availableForLoading = (config: Config, name: string) => name === 'edit_file' || DEFERRED_TOOLS.has(name) || Object.hasOwn(config.registrations, name);
+const availableForLoading = (config: Config, name: string) => ['edit_file', 'apply_patch'].includes(name) || DEFERRED_TOOLS.has(name) || Object.hasOwn(config.registrations, name);
 const TOOLS: Tool[] = [
   defineTool({ name: 'load_capabilities', description: 'Expose additional tool schemas starting with the next request, for this turn only. Does not grant approval.', needsApproval: false,
-    parameters: obj({ capabilities: { type: 'array', items: { type: 'string' }, description: 'Capability names: edit_file (adds an operation to file_system), run_shell, run_node, update_memory, knowledge_memory, code_mode, or an ext_ name found via list_capabilities' } }),
+    parameters: obj({ capabilities: { type: 'array', items: { type: 'string' }, description: 'Capability names: edit_file or apply_patch (file_system operations), run_shell, run_node, git_diff, run_checks, update_memory, knowledge_memory, code_mode, or an ext_ name from list_capabilities' } }),
     run: ({ capabilities }, { config, loadCapabilities }) => {
       if (!capabilities.length || capabilities.some((name) => !availableForLoading(config, name)))
-        return { content: `Expected known deferred names: edit_file, ${[...DEFERRED_TOOLS].join(', ')}, or names from list_capabilities.`, is_error: true };
+        return { content: `Expected known deferred names: edit_file, apply_patch, ${[...DEFERRED_TOOLS].join(', ')}, or names from list_capabilities.`, is_error: true };
       if (!loadCapabilities) return { content: 'Capability loading is unavailable outside a turn.', is_error: true };
       const names = [...new Set(capabilities)];
       loadCapabilities(names);
@@ -258,12 +261,117 @@ const TOOLS: Tool[] = [
   defineTool({ name: 'run_shell', needsApproval: true,
     description: `Run one shell command in the workspace (${SHELL}). Returns the exit code and combined output. Needs user approval.`,
     parameters: obj({ command: str('The command line') }),
-    run: shell }),
+    run: (args, ctx) => shell(args, ctx) }),
   defineTool({ name: 'run_node', needsApproval: true,
     description: 'Run JavaScript in a separate Node.js process in the workspace, without a shell. Uses the same approval policy, timeout, and output limits as run_shell. Not sandboxed.',
     parameters: obj({ code: str('CommonJS JavaScript source; use require() or dynamic import() and console.log() for results') }),
     run: runNode }),
+  defineTool({ name: 'git_diff', needsApproval: true,
+    description: 'Review tracked staged or unstaged workspace changes. Use summary first, then hunks for one file. Needs user approval.',
+    parameters: { ...obj({ scope: { ...str('Diff source'), enum: ['staged', 'unstaged'] },
+      view: { ...str('Summary or one file’s hunks'), enum: ['summary', 'hunks'] }, path: str('Workspace-relative file path for hunks; omit for summary') }),
+      required: ['scope', 'view'], additionalProperties: false },
+    run: ({ scope, view, path }, ctx) => {
+      if (!['staged', 'unstaged'].includes(scope)) throw new Error('expected staged or unstaged scope');
+      if (view === 'hunks' && typeof path === 'string') {
+        relativeFile(path);
+        if (readable(ctx.cwd, path).atRoot || statSync(resolve(ctx.cwd, path), { throwIfNoEntry: false })?.isDirectory()) throw new Error('expected a file path');
+      } else if (view !== 'summary' || path !== undefined) throw new Error('use summary without path, or hunks with a file path');
+      const git = executable('git');
+      return runProcess(git, ['--no-pager', '-c', 'core.fsmonitor=false', 'diff', '--no-ext-diff', '--no-textconv',
+        '--no-color', '--no-renames', '--ignore-submodules=all', ...(scope === 'staged' ? ['--cached'] : []),
+        ...(view === 'summary' ? ['--stat'] : ['--patch']), '--', path === undefined ? '.' : `:(literal)${relative(ctx.cwd, resolve(ctx.cwd, path)).split(sep).join('/')}`, ':(exclude).yash'], false, ctx);
+    } }),
+  defineTool({ name: 'run_checks', needsApproval: false,
+    description: 'Run one existing project check command with normal shell approval, or page through its saved output this turn without rerunning.',
+    parameters: { ...obj({ operation: { ...str('Operation to run'), enum: ['run', 'output'] },
+      command: str('Existing project check command for run, e.g. npm test'), offset: str('Character offset for output; omit to start at zero') }),
+      required: ['operation'], additionalProperties: false },
+    run: async ({ operation, command, offset }, ctx) => {
+      if (operation === 'output') {
+        const output = ctx.checks?.output;
+        if (output === undefined) throw new Error('No check output saved in this turn.');
+        const start = offset === undefined ? 0 : Number(offset);
+        if (!Number.isSafeInteger(start) || start < 0 || start > output.length) throw new Error('invalid output offset');
+        const end = Math.min(output.length, start + Math.max(1, ctx.config.max_output_chars - 80));
+        return { content: `next_offset: ${end < output.length ? end : 'none'}\n${output.slice(start, end)}`, meta: { next_offset: end < output.length ? end : null, captured_chars: output.length } };
+      }
+      if (ctx.checks) delete ctx.checks.output;
+      let output = '';
+      const t0 = Date.now();
+      const result = await shell({ command }, ctx, (text) => { output = text; });
+      const duration_ms = Date.now() - t0;
+      if (ctx.checks) ctx.checks.output = output;
+      const excerpt = Math.floor(ctx.config.max_output_chars / 2);
+      return { ...result, content: result.content + `duration_ms: ${duration_ms}\ncaptured_chars: ${output.length}\n` +
+        (excerpt ? (result.is_error ? output.slice(-excerpt) : output.slice(0, excerpt)) : ''),
+        meta: { ...result.meta, duration_ms, captured_chars: output.length } };
+    } }),
 ];
+
+function executable(name: string): string {
+  const win = process.platform === 'win32';
+  const found = (process.env.PATH ?? '').split(delimiter).map(dir => win ? dir.replace(/^"(.*)"$/, '$1') : dir)
+    .filter(isAbsolute).map(dir => join(dir, win ? name + '.exe' : name)).find(file => {
+      try { accessSync(file, constants.X_OK); return statSync(file).isFile(); } catch { return false; }
+    });
+  if (!found) throw new Error(`${name} executable not found on PATH`);
+  return found;
+}
+
+function relativeFile(path: string) {
+  if (!path || isAbsolute(path) || (SHELL === 'cmd.exe' && /[:\\]/.test(path))) throw new Error('expected a relative file path with forward slashes');
+}
+
+// ponytail: exact-text hunks in one existing file; add unified diff only if interoperability warrants it.
+function applyPatch({ path, patch }: { path: string; patch: string }, ctx: ToolCtx): Out {
+  relativeFile(path);
+  if (Buffer.byteLength(patch) > ctx.config.max_file_bytes) throw new Error('patch exceeds max_file_bytes');
+  const hunks: unknown = JSON.parse(patch);
+  if (!Array.isArray(hunks) || !hunks.length || hunks.length > 64 || !hunks.every(h => h && typeof h === 'object' &&
+      Object.keys(h).length === 2 && typeof h.old_text === 'string' && h.old_text.length && typeof h.new_text === 'string'))
+    throw new Error('expected a JSON array of 1–64 {old_text, new_text} hunks');
+  return editText(path, hunks, ctx);
+}
+
+function editText(path: string, hunks: { old_text: string; new_text: string }[], { cwd, config }: ToolCtx): Out {
+  const target = writeTarget(cwd, path);
+  const before = statSync(target, { bigint: true });
+  if (!before.isFile()) throw new Error('expected a regular file');
+  const tooLarge = `file larger than ${config.max_file_bytes} bytes`;
+  if (before.size > config.max_file_bytes) throw new Error(tooLarge);
+  const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(target));
+  const edits = hunks.map(({ old_text, new_text }) => {
+    if (!old_text) throw new Error('old_text must not be empty');
+    const start = content.indexOf(old_text);
+    if (start < 0) throw new Error('old_text not found');
+    if (content.indexOf(old_text, start + 1) >= 0) throw new Error('old_text occurs more than once');
+    return { start, end: start + old_text.length, new_text };
+  }).sort((a, b) => a.start - b.start);
+  let end = 0;
+  const parts: string[] = [];
+  for (const edit of edits) {
+    if (edit.start < end) throw new Error('patch hunks overlap');
+    parts.push(content.slice(end, edit.start), edit.new_text);
+    end = edit.end;
+  }
+  parts.push(content.slice(end));
+  const edited = parts.join('');
+  if (!edited.isWellFormed()) throw new Error('replacement would produce invalid UTF-8');
+  if (Buffer.byteLength(edited) > config.max_file_bytes) throw new Error(tooLarge);
+  const temp = mkdtempSync(resolve(dirname(target), '.yash-edit-'));
+  try {
+    const draft = resolve(temp, 'content');
+    writeFileSync(draft, edited, { flag: 'wx', mode: 0o600 });
+    chmodSync(draft, Number(before.mode & 0o777n));
+    // ponytail: detects ordinary concurrent changes, not races with hostile writers. Upgrade: OS isolation.
+    const after = statSync(target, { bigint: true });
+    if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
+        after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) throw new Error('file changed during edit');
+    renameSync(draft, target);
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+  return { content: `edited ${path}` };
+}
 
 const FILE_FUNCTIONS: Tool[] = [
   defineTool({ name: 'read_file', description: 'Read a UTF-8 text file inside the workspace.', needsApproval: false,
@@ -319,6 +427,22 @@ const FILE_FUNCTIONS: Tool[] = [
       }
       return { content };
     } }),
+  defineTool({ name: 'code_lookup', description: 'Find case-sensitive literal text matches with path and line number. No symbol resolution. Requires rg on PATH.', needsApproval: false,
+    parameters: obj({ path: str('Workspace-relative file or directory; "." searches the workspace'), query: str('Non-empty single-line literal text') }),
+    run: async ({ path, query }, ctx) => {
+      relativeFile(path);
+      if (!query || /[\r\n\0]/.test(query) || query.length > ctx.config.max_command_chars) throw new Error('expected a bounded single-line query');
+      const { target } = readable(ctx.cwd, path);
+      const file = await stat(target);
+      if (!file.isFile() && !file.isDirectory()) throw new Error('expected a regular file or directory');
+      ctx.signal?.throwIfAborted();
+      // ponytail: rg text matches, respects ignore files; add symbol resolution only with LSP.
+      const searchPath = relative(realPath(ctx.cwd), target);
+      const result = await runProcess(executable('rg'), ['--no-config', '--fixed-strings', '--line-number', '--with-filename',
+        '--color=never', '--no-heading', '--max-filesize', String(ctx.config.max_file_bytes), '--glob', '!**/.yash', '--glob', '!**/.git',
+        '-e', query, '--', searchPath.startsWith('-') ? '.' + sep + searchPath : searchPath || '.'], false, ctx);
+      return result.content === 'exit_code: 1\n' ? { content: 'No text matches.', meta: result.meta } : result;
+    } }),
   defineTool({ name: 'write_file', description: 'Create or overwrite a UTF-8 text file inside the workspace. Needs user approval.', needsApproval: true,
     parameters: obj({ path: str('Path relative to the workspace'), content: str('Required for write_file: full new content of the file') }),
     run: ({ path, content }, { cwd, config }) => {
@@ -331,39 +455,19 @@ const FILE_FUNCTIONS: Tool[] = [
     } }),
   defineTool({ name: 'edit_file', description: 'Replace exactly one literal match in an existing UTF-8 workspace file. Needs user approval.', needsApproval: true,
     parameters: obj({ path: str('Path relative to the workspace'), old_text: str('Required for edit_file: non-empty exact text that occurs once'), new_text: str('Required for edit_file: replacement text; empty deletes the match') }),
-    run: ({ path, old_text, new_text }, { cwd, config }) => {
+    run: ({ path, old_text, new_text }, ctx) => {
       if (isAbsolute(path) || (SHELL === 'cmd.exe' && path.includes(':'))) throw new Error('expected a relative file path');
-      if (!old_text) throw new Error('old_text must not be empty');
-      const target = writeTarget(cwd, path);
-      const before = statSync(target, { bigint: true });
-      if (!before.isFile()) throw new Error('expected a regular file');
-      const tooLarge = `file larger than ${config.max_file_bytes} bytes`;
-      if (before.size > config.max_file_bytes) throw new Error(tooLarge);
-      const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(target));
-      const start = content.indexOf(old_text);
-      if (start < 0) throw new Error('old_text not found');
-      if (content.indexOf(old_text, start + 1) >= 0) throw new Error('old_text occurs more than once');
-      const edited = content.slice(0, start) + new_text + content.slice(start + old_text.length);
-      if (!edited.isWellFormed()) throw new Error('replacement would produce invalid UTF-8');
-      if (Buffer.byteLength(edited) > config.max_file_bytes) throw new Error(tooLarge);
-      const temp = mkdtempSync(resolve(dirname(target), '.yash-edit-'));
-      try {
-        const draft = resolve(temp, 'content');
-        writeFileSync(draft, edited, { flag: 'wx', mode: 0o600 });
-        chmodSync(draft, Number(before.mode & 0o777n));
-        // ponytail: detects ordinary concurrent changes, not races with hostile writers. Upgrade: OS isolation.
-        const after = statSync(target, { bigint: true });
-        if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
-            after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) throw new Error('file changed during edit');
-        renameSync(draft, target);
-      } finally { rmSync(temp, { recursive: true, force: true }); }
-      return { content: `edited ${path}` };
+      return editText(path, [{ old_text, new_text }], ctx);
     } }),
+  defineTool({ name: 'apply_patch', description: 'Validate and atomically apply non-overlapping exact-text hunks to one existing workspace file. Needs user approval.', needsApproval: true,
+    parameters: obj({ path: str('Workspace-relative file path'), patch: str('JSON array of 1–64 {old_text, new_text} hunks. Each old_text must occur once in the original file.') }),
+    run: applyPatch }),
 ];
 
 // ponytail: flat schema across providers; use operation-specific schemas once all providers support them.
-export function fileSystemSchema(edit: boolean, readOnly = false): ToolSchema {
-  const functions = FILE_FUNCTIONS.filter(({ name }) => ((edit && !readOnly) || name !== 'edit_file') && (!readOnly || name !== 'write_file'));
+export function fileSystemSchema(edit: boolean, readOnly = false, patch = false): ToolSchema {
+  const functions = FILE_FUNCTIONS.filter(({ name, needsApproval }) => (!readOnly || !needsApproval) &&
+    (edit || name !== 'edit_file') && (patch || name !== 'apply_patch'));
   return {
     name: 'file_system', description: 'Send only fields for the selected operation. ' + functions.map(({ name, description }) => `${name}: ${description}`).join(' '),
     parameters: { type: 'object', additionalProperties: false, required: ['operation', 'path'], properties: {
@@ -418,9 +522,9 @@ export async function execute(name: string, argsJson: string, ctx: ToolCtx, regi
     const fn = FILE_FUNCTIONS.find((entry) => entry.name === operation);
     if (!fn) return fail('expected a valid file_system operation; nothing was executed');
     tool = fn;
-    if (operation === 'edit_file' && !ctx.editFileDisclosed) {
+    if ((operation === 'edit_file' && !ctx.editFileDisclosed) || (operation === 'apply_patch' && !ctx.patchDisclosed)) {
       meta.skipped = true;
-      return fail('edit_file was not exposed for this request. Use load_capabilities, then call file_system in a later reply.');
+      return fail(`${operation} was not exposed for this request. Use load_capabilities, then call file_system in a later reply.`);
     }
     const args = raw as Record<string, unknown>;
     for (const key of Object.keys(args)) {
@@ -439,7 +543,10 @@ export async function execute(name: string, argsJson: string, ctx: ToolCtx, regi
     if (error) return fail(`${error}; nothing was executed`);
   }
   const confirmStorage = needsStorageConfirmation(name, args);
-  if (tool.needsApproval || confirmStorage) {
+  if (name === 'run_checks' && !(args.operation === 'run' && typeof args.command === 'string' && args.command.trim() && args.offset === undefined) &&
+      !(args.operation === 'output' && args.command === undefined && (args.offset === undefined || (typeof args.offset === 'string' && /^\d+$/.test(args.offset)))))
+    return fail('expected run with command or output with optional offset');
+  if (tool.needsApproval || confirmStorage || (name === 'run_checks' && args.operation === 'run')) {
     const mode = ctx.config.approval;
     meta.approval = mode === 'disable' ? 'rejected' : mode === 'allow' && !extension && !confirmStorage ? 'allowed'
       : await Promise.resolve().then(() => ctx.approve(name, args)).catch(() => 'unavailable');

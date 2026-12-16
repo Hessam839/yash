@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import type { Config } from './config.ts';
 import type { EventRow, Store } from './db.ts';
+import { T } from './text.ts';
 
 export type ChatCommandContext = {
   cwd: string;
@@ -18,6 +19,7 @@ export const CHAT_COMMANDS: readonly Command[] = [
   { name: '/approve', summary: 'Show or change approval mode', syntax: '/approve [ask|smart|allow|disable]', support: 'dispatch' },
   { name: '/attach', summary: 'Attach a JPEG, PNG, or UTF-8 text file to the next prompt (interactive chat)', syntax: '/attach <path>', support: 'dispatch' },
   { name: '/commands', summary: 'Open the command menu', support: 'tui' },
+  { name: '/context', summary: T.contextSummary, support: 'local' },
   { name: '/detach', summary: 'Remove the pending attachment (interactive chat)', support: 'dispatch' },
   { name: '/exit', summary: 'Quit chat', support: 'dispatch' },
   { name: '/help', summary: 'Show command help', syntax: '/help [command|config]', support: 'local' },
@@ -76,6 +78,20 @@ export function handleChatCommand(input: string, context: ChatCommandContext): C
   if (!command) return { handled: true, text: `Unknown command: ${safe(commandName)}. Use /help.` };
   if ((command.support === 'tui' || commandName === '/exit') && raw.trim()) return { handled: true, text: `Usage: ${commandName}` };
   if (commandName === '/help') return { handled: true, text: help(raw.trim(), context) };
+  if (commandName === '/context') {
+    if (raw.trim()) return { handled: true, text: T.contextUsageCommand };
+    const session = scopedSession(context, context.sessionId);
+    const request = session && context.store.events(session.id).findLast(e => e.type === 'request/header')?.payload;
+    const stats = request?.context;
+    if (!stats?.source_estimates) return { handled: true, text: T.contextNoRequest };
+    const count = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : '?';
+    const sources = ['system', 'user', 'assistant', 'tool', 'attachments', 'schemas']
+      .map(source => `${source}: ${count(stats.source_estimates[source])}`).join(', ');
+    const tools = Array.isArray(request.tools) ? request.tools.filter((name: unknown) => typeof name === 'string' && /^[\w-]+$/.test(name)).join(', ') : '';
+    const usage = stats.usage;
+    return { handled: true, text: T.contextReport(sources, tools, count(stats.dropped_messages),
+      usage ? [count(usage.estimated), count(usage.budget)] : undefined) };
+  }
   if (commandName === '/status') {
     const session = scopedSession(context, context.sessionId);
     return { handled: true, text: `Workspace: ${safe(context.cwd)}\nSession: ${session?.id ?? 'no current session'}\nModel: ${safe(context.config.model)}\nApproval: ${safe(context.config.approval)}\n${session ? summarize(context.store.events(session.id)).split('\n')[0] : 'Latest turn: unavailable'}\nDatabase: ${safe(context.dbPath)}` };

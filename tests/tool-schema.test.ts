@@ -12,6 +12,8 @@ const expected: Record<string, string[]> = {
   code_mode: ['code'],
   run_shell: ['command'],
   run_node: ['code'],
+  git_diff: ['scope', 'view'],
+  run_checks: ['operation'],
   file_system: ['operation', 'path'],
 };
 
@@ -22,7 +24,7 @@ test('tool schemas publish the expected fields', () => {
     assert.ok(fields, `unexpected tool: ${schema.name}`);
     assert.equal(schema.parameters.type, 'object', schema.name);
     assert.deepEqual(schema.parameters.required, fields, schema.name);
-    const optional = schema.name === 'file_system' ? ['content', 'pattern'] : schema.name === 'knowledge_memory' ? ['value'] : [];
+    const optional = schema.name === 'file_system' ? ['content', 'pattern', 'query'] : schema.name === 'git_diff' ? ['path'] : schema.name === 'run_checks' ? ['command', 'offset'] : schema.name === 'knowledge_memory' ? ['value'] : [];
     assert.deepEqual(Object.keys(schema.parameters.properties).sort(), [...fields, ...optional].sort(), schema.name);
     for (const field of fields) {
       const property = schema.parameters.properties[field];

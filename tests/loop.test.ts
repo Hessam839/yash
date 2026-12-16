@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULTS } from '../src/config.ts';
 import { Store } from '../src/db.ts';
 import { finalStatus, history, recover, runTurn, startSession, type RunOpts } from '../src/loop.ts';
 import { ScriptedProvider, type ScriptStep } from '../src/provider.ts';
+import { handleChatCommand } from '../src/chat-commands.ts';
 import { detectCliTools, SHELL } from '../src/tools.ts';
 
 function setup(steps: ScriptStep[], extra: Partial<RunOpts> = {}) {
@@ -55,6 +57,61 @@ test('loop: capability disclosure starts next request, resets next turn, and gra
     assert.deepEqual(approvals, ['file_system']);
     assert.equal(readFileSync(join(s.cwd, 'marker.txt'), 'utf8'), 'before');
   } finally { s.store.close(); }
+});
+
+test('loop: review tools enforce disclosure and approval, and /context reads local stats', async () => {
+  const inventory = detectCliTools().cli_tools;
+  const git = inventory.includes('git');
+  const rg = inventory.includes('rg');
+  const file = (operation: string, args: object) => call('file_system', { operation, path: 'a.txt', ...args });
+  const patch = (...hunks: [string, string][]) => file('apply_patch', {
+    patch: JSON.stringify(hunks.map(([old_text, new_text]) => ({ old_text, new_text }))),
+  });
+  const good = patch(['before', 'after'], ['old', 'new']);
+  const check = (args: object) => call('run_checks', args);
+  const reviews = git ? [
+    call('git_diff', { scope: 'staged', view: 'summary' }),
+    call('git_diff', { scope: 'unstaged', view: 'hunks', path: 'a.txt' }),
+  ] : [];
+  const approvals: string[] = [];
+  const done = { content: 'STATUS: DONE' };
+  const s = setup([
+    { tool_calls: [call('load_capabilities', { capabilities: ['apply_patch', 'git_diff', 'run_checks'] }), good] },
+    { tool_calls: [patch(['before', 'changed'], ['fore', 'overlap']), good, ...reviews,
+      ...(rg ? [file('code_lookup', { query: 'after' })] : []),
+      check({ operation: 'run', command: 'echo NOT_APPROVED' }),
+      check({ operation: 'run', command: 'echo CHECK_FAILED && exit 7' }),
+      check({ operation: 'output' })] }, done,
+    { tool_calls: [call('load_capabilities', { capabilities: ['run_checks'] })] },
+    { tool_calls: [check({ operation: 'output' })] }, done,
+  ], { approve: async (name, args) => { approvals.push(name); return args.command === 'echo NOT_APPROVED' ? 'rejected' : 'allowed'; } });
+  try {
+    const path = join(s.cwd, 'a.txt');
+    writeFileSync(path, 'before\nold\n');
+    if (git) {
+      execFileSync('git', ['init', '-q'], { cwd: s.cwd });
+      execFileSync('git', ['-c', 'core.autocrlf=false', 'add', '--', 'a.txt'], { cwd: s.cwd });
+    }
+    assert.equal((await runTurn(s.opts, 'review changes')).reason, 'done');
+    const results = s.store.events(s.sessionId).filter(e => e.type === 'tool/result').map(e => e.payload);
+    assert.match(results[1].content, /not exposed/);
+    assert.match(results[2].content, /overlap/);
+    assert.equal(readFileSync(path, 'utf8'), 'after\nnew\n');
+    if (git) {
+      assert.match(results[4].content, /a\.txt.*2 insertions/s);
+      assert.match(results[5].content, /^\+after\r?$/m);
+    }
+    if (rg) assert.match(results.find(p => p.name === 'file_system' && p.content.includes(':1:'))?.content, /a\.txt:1:after/);
+    assert.deepEqual(approvals, ['file_system', 'file_system', ...reviews.map(r => r.name), 'run_checks', 'run_checks']);
+    assert.match(results.at(-3).content, /approval rejected/);
+    assert.match(results.at(-2).content, /exit_code: 7[\s\S]*duration_ms: \d+[\s\S]*CHECK_FAILED/);
+    assert.match(results.at(-1).content, /next_offset: none[\s\S]*CHECK_FAILED/);
+    const report = handleChatCommand('/context', { ...s.opts, dbPath: ':memory:' });
+    assert.match(report.text!, /Approx\. tokens[\s\S]*system: \d+[\s\S]*schemas: \d+/);
+    assert.match(report.text!, /Exposed tools: .*run_checks/);
+    assert.equal((await runTurn(s.opts, 'new turn')).reason, 'done');
+    assert.match(s.last('tool/result').content, /No check output saved/);
+  } finally { s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
 });
 
 test('loop: code_mode filters outputs, checks exposure before effects, and stops on denial', async () => {

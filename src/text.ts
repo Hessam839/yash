@@ -106,6 +106,12 @@ options: --yes  --json  --session id  --cwd dir  --config file  --db path  --scr
   commandTitle: 'Commands | Type to filter | ↑/↓ | Tab | Enter | Esc',
   commandNoMatches: 'No matching commands',
   commandLabels: { '/model': 'Choose model', '/exit': 'Quit chat', '/approve': 'Show approval options' },
+  contextSummary: 'Show context stats for the latest model request',
+  contextUsageCommand: 'Usage: /context',
+  contextNoRequest: 'No context stats recorded for this session.',
+  contextReport: (sources: string, tools: string, dropped: number | string, usage?: (number | string)[]) =>
+    `Latest request | Approx. tokens by source (not provider counts): ${sources}\nExposed tools: ${tools || 'none'}\nMessages dropped or summarized this turn: ${dropped}` +
+    (usage ? `\nFitting estimate / input budget: ${usage[0]} / ${usage[1]}` : ''),
   contextNoEstimate: 'Context: no estimate',
   contextCompacting: 'Compacting earlier conversation...',
   contextCompactionFailed: 'Context compaction failed.',

@@ -606,7 +606,8 @@ test('tui: Tab inserts highlighted commands; Enter runs them and parameter comma
     t.keys('/');
     await until(() => /> \/approve  /.test(last()), 'first command highlighted');
     const names = [...last().matchAll(/(?:> |  )(\/[a-z]+)  /g)].map((match) => match[1]);
-    assert.equal(names.length, 15);
+    assert.equal(names.length, 16);
+    assert.ok(names.includes('/context'));
     assert.deepEqual(names, [...names].sort());
     t.keys('mox');
     await until(() => last().includes('No matching commands'), 'unmatched filter');
@@ -741,7 +742,7 @@ test('tui: discovers startup model budget and switches models without deleting h
     await until(() => last().includes('Commands |'), 'explicit commands menu');
     t.keys('\x1b[B');
     await until(() => /> \/attach/.test(last()), 'down selects attach');
-    t.keys('\x1b[B'.repeat(7));
+    t.keys('\x1b[B'.repeat(8));
     await until(() => /> \/model/.test(last()), 'model selected');
     t.keys('\r');
     await until(() => last().includes('Providers |') && last().includes('LM Studio'), 'provider picker');
