@@ -1,16 +1,23 @@
 import { accessSync, chmodSync, constants, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { readFile, readdir, stat } from 'node:fs/promises';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, matchesGlob, relative, resolve, sep } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { SHELL_PIPE_DRAIN_GRACE_MS, type Config } from './config.ts';
-import type { ToolSchema } from './types.ts';
-import { appendMemory } from './memory.ts';
+import type { ToolCall, ToolSchema } from './types.ts';
+import { appendMemory, knowledgeMemory, validateKnowledgeMemory } from './memory.ts';
+import { callFunction, callMcp, readSkill } from './registrations.ts';
 
 export type Approval = 'allowed' | 'rejected' | 'unavailable';
 export type AskUser = (question: string, options: string[]) => Promise<number | undefined>;
-export type ToolCtx = { cwd: string; approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>; askUser?: AskUser; config: Config; signal?: AbortSignal };
+export type ToolCtx = { cwd: string; approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>; askUser?: AskUser; config: Config; signal?: AbortSignal; loadCapabilities?: (names: string[]) => void; editFileDisclosed?: boolean; runCodeMode?: (code: string) => Promise<Out> };
 // ponytail: exact arguments only, in memory. Add explicit rule management before broader or persistent grants.
 export const approvalKey = (tool: string, args: Record<string, unknown>) => JSON.stringify([tool, Object.entries(args).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]);
+export function approvalLabel(config: Config, tool: string): string {
+  if (!Object.hasOwn(config.registrations, tool)) return tool;
+  const entry = config.registrations[tool];
+  return entry.kind === 'mcp' ? `${tool} (MCP ${entry.tool} at ${JSON.stringify(entry.url)})`
+    : `${tool} (${entry.kind} ${JSON.stringify(entry.path)})`;
+}
 export type ToolResult = { content: string; is_error: boolean; meta: Record<string, unknown> };
 type Out = { content: string; is_error?: boolean; meta?: Record<string, unknown> };
 type Schema = ToolSchema['parameters'];
@@ -33,6 +40,8 @@ const defineTool = <const P extends Schema>(tool: ToolDefinition<P>): Tool<P> =>
   bind: (raw, ctx) => {
     if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { error: 'arguments must be a JSON object' };
     const args = raw as Record<string, unknown>;
+    if (tool.parameters.additionalProperties === false && Object.keys(args).some((key) => !Object.hasOwn(tool.parameters.properties, key)))
+      return { error: 'unexpected argument' };
     for (const key of tool.parameters.required) {
       const want = tool.parameters.properties[key].type;
       const value = args[key];
@@ -83,7 +92,7 @@ function writeTarget(cwd: string, path: string): string {
   return target;
 }
 
-// ponytail: hide default state from read/list only, not from approved shell commands. Upgrade: OS sandbox.
+// ponytail: hide default state from file discovery and reads, not from approved shell commands. Upgrade: OS sandbox.
 function readable(cwd: string, path: string) {
   const abs = inside(cwd, path);
   if (topName(cwd, abs) === '.yash') throw new Error('harness state is not accessible');
@@ -137,14 +146,28 @@ function killTree(pid: number): void {
 }
 
 function shell({ command }: { command: string }, ctx: ToolCtx): Promise<Out> {
-  const { max_command_chars, max_output_chars, max_stream_chars, shell_timeout_ms } = ctx.config;
+  const { max_command_chars } = ctx.config;
   if (command.length > max_command_chars) throw new Error(`command longer than ${max_command_chars} chars; write a script file instead`);
   const win = SHELL === 'cmd.exe';
   const shellPath = win && process.env.SystemRoot ? resolve(process.env.SystemRoot, 'System32', SHELL) : SHELL;
+  // chcp 65001 makes cmd.exe builtins emit UTF-8 so Persian output survives.
+  return runProcess(win ? `chcp 65001>nul && ${command}` : command, [], shellPath, ctx);
+}
+
+function runNode({ code }: { code: string }, ctx: ToolCtx): Promise<Out> {
+  if (Buffer.byteLength(code) > ctx.config.max_file_bytes) throw new Error(`code larger than ${ctx.config.max_file_bytes} bytes`);
+  if (!code.trim()) throw new Error('code must not be empty');
+  const bun = (globalThis as typeof globalThis & { Bun?: { which: (name: string, options: { PATH: string }) => string | null } }).Bun;
+  const node = bun ? bun.which('node', { PATH: (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).join(delimiter) }) : process.execPath;
+  if (!node || !isAbsolute(node)) throw new Error('Node.js executable not found on PATH');
+  return runProcess(node, ['--input-type=commonjs', '-'], false, ctx, code);
+}
+
+function runProcess(command: string, args: string[], shell: string | false, ctx: ToolCtx, input?: string): Promise<Out> {
+  const { max_output_chars, max_stream_chars, shell_timeout_ms } = ctx.config;
   return new Promise((done) => {
-    // chcp 65001 makes cmd.exe builtins emit UTF-8 so Persian output survives.
-    const child = spawn(win ? `chcp 65001>nul && ${command}` : command,
-      { cwd: ctx.cwd, shell: shellPath, env: scrubbedEnv(), windowsHide: true, detached: !win, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(command, args, { cwd: ctx.cwd, shell, env: scrubbedEnv(), windowsHide: true,
+      detached: process.platform !== 'win32', stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     let out = '';
     let seen = 0; // chars produced, including those dropped: lets a reviewer tell "not shown" from "not stored"
     let timedOut = false;
@@ -155,7 +178,8 @@ function shell({ command }: { command: string }, ctx: ToolCtx): Promise<Out> {
       ctx.signal?.removeEventListener('abort', stop);
       if (child.pid !== undefined) killTree(child.pid);
       // A detached descendant may still hold the pipes open.
-      dropTimer = setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); }, SHELL_PIPE_DRAIN_GRACE_MS).unref();
+      child.stdin?.destroy();
+      dropTimer = setTimeout(() => { child.stdout?.destroy(); child.stderr?.destroy(); }, SHELL_PIPE_DRAIN_GRACE_MS).unref();
     };
     const timer = setTimeout(() => { timedOut = true; stop(); }, shell_timeout_ms);
     ctx.signal?.addEventListener('abort', stop, { once: true });
@@ -165,16 +189,19 @@ function shell({ command }: { command: string }, ctx: ToolCtx): Promise<Out> {
       if (out.length <= max_output_chars) out += s;
       if (seen >= max_stream_chars) { streamCapped = true; stop(); }
     };
-    child.stdout.setEncoding('utf8').on('data', add);
-    child.stderr.setEncoding('utf8').on('data', add);
+    let inputError: Error | undefined;
+    if (input !== undefined) child.stdin!.on('error', (error) => { inputError = error; }).end(input, 'utf8');
+    child.stdout!.setEncoding('utf8').on('data', add);
+    child.stderr!.setEncoding('utf8').on('data', add);
     child.on('error', (e) => { clearTimeout(timer); ctx.signal?.removeEventListener('abort', stop); done({ content: String(e), is_error: true }); });
     child.on('close', (code) => {
       clearTimeout(timer);
       clearTimeout(dropTimer);
       ctx.signal?.removeEventListener('abort', stop);
       const cancelled = ctx.signal?.aborted === true;
-      done({ content: `exit_code: ${cancelled ? 'cancelled' : timedOut ? 'timeout' : streamCapped ? 'stopped' : code}\n${streamCapped ? 'output limit reached; command stopped\n' : ''}${out}`,
-        is_error: cancelled || timedOut || streamCapped || code !== 0, meta: { exit_code: code, cancelled, timed_out: timedOut, stream_capped: streamCapped, stream_chars: seen } });
+      const inputFailed = !cancelled && !timedOut && !streamCapped && inputError;
+      done({ content: `exit_code: ${cancelled ? 'cancelled' : timedOut ? 'timeout' : streamCapped ? 'stopped' : code}\n${streamCapped ? 'output limit reached; command stopped\n' : ''}${inputFailed ? `could not send code to Node.js: ${inputFailed.message}\n` : ''}${out}`,
+        is_error: cancelled || timedOut || streamCapped || !!inputFailed || code !== 0, meta: { exit_code: code, cancelled, timed_out: timedOut, stream_capped: streamCapped, stream_chars: seen } });
     });
   });
 }
@@ -182,7 +209,24 @@ function shell({ command }: { command: string }, ctx: ToolCtx): Promise<Out> {
 const str = (description: string) => ({ type: 'string', description });
 const obj = <const P extends Schema['properties']>(properties: P) => ({ type: 'object' as const, properties, required: Object.keys(properties) as (keyof P & string)[] });
 
+export const DEFERRED_TOOLS = new Set(['run_shell', 'run_node', 'update_memory', 'knowledge_memory', 'code_mode']);
+export const needsStorageConfirmation = (name: string, args: Record<string, unknown>) =>
+  name === 'update_memory' || (name === 'knowledge_memory' && (args.operation === 'write' || args.operation === 'clear'));
+const availableForLoading = (config: Config, name: string) => name === 'edit_file' || DEFERRED_TOOLS.has(name) || Object.hasOwn(config.registrations, name);
 const TOOLS: Tool[] = [
+  defineTool({ name: 'load_capabilities', description: 'Expose additional tool schemas starting with the next request, for this turn only. Does not grant approval.', needsApproval: false,
+    parameters: obj({ capabilities: { type: 'array', items: { type: 'string' }, description: 'Capability names: edit_file (adds an operation to file_system), run_shell, run_node, update_memory, knowledge_memory, code_mode, or an ext_ name found via list_capabilities' } }),
+    run: ({ capabilities }, { config, loadCapabilities }) => {
+      if (!capabilities.length || capabilities.some((name) => !availableForLoading(config, name)))
+        return { content: `Expected known deferred names: edit_file, ${[...DEFERRED_TOOLS].join(', ')}, or names from list_capabilities.`, is_error: true };
+      if (!loadCapabilities) return { content: 'Capability loading is unavailable outside a turn.', is_error: true };
+      const names = [...new Set(capabilities)];
+      loadCapabilities(names);
+      return { content: `Available next request: ${names.join(', ')}.` };
+    } }),
+  defineTool({ name: 'list_capabilities', description: 'List registered function, MCP tool, and skill names with short descriptions. Does not load schemas or run extensions.', needsApproval: false,
+    parameters: obj({}),
+    run: (_, { config }) => ({ content: JSON.stringify(Object.entries(config.registrations).map(([name, { kind, description }]) => ({ name, kind, description }))) }) }),
   defineTool({ name: 'ask_user', description: 'Ask the user one question with 2–9 distinct choices. Use when their decision is needed, not as tool approval. Returns the selected choice.', needsApproval: false,
     parameters: obj({ question: str('Single-line question, up to 200 characters'), options: { type: 'array', items: { type: 'string' }, description: '2–9 distinct single-line choices, up to 80 characters each' } }),
     run: async ({ question, options }, { askUser, signal }) => {
@@ -200,6 +244,28 @@ const TOOLS: Tool[] = [
       appendMemory(cwd, scope, note);
       return { content: `Note saved in ${scope} memory.` };
     } }),
+  defineTool({ name: 'knowledge_memory', needsApproval: false,
+    description: 'Manage Markdown knowledge or memory. Project scope is shared by agents in this workspace; global scope is shared across workspaces under this OS account. Knowledge is on demand; memory is added to future turns as untrusted reference. Write replaces the whole document; clear empties it. Both require confirmation. Never store secrets.',
+    parameters: { ...obj({ operation: { ...str('Operation to run'), enum: ['read', 'search', 'write', 'clear'] },
+      scope: { ...str('Storage scope'), enum: ['project', 'global'] }, kind: { ...str('Document kind'), enum: ['knowledge', 'memory'] },
+      value: str('Case-insensitive literal query for search or complete Markdown for write. Omit for read and clear.') }),
+      required: ['operation', 'scope', 'kind'], additionalProperties: false },
+    run: ({ operation, scope, kind, value }, { cwd }) => ({ content: knowledgeMemory(cwd, operation, scope, kind === 'knowledge' ? kind : 'memory', value) }) }),
+  defineTool({ name: 'code_mode', needsApproval: false,
+    description: 'Run one bounded JSON script of up to 8 sequential calls to exposed file_system, update_memory, knowledge_memory, or registered tools. Normal approvals apply. Stops on error. No JavaScript.',
+    parameters: { ...obj({ code: str('JSON array of steps with name, arguments (object), and optional keep: true to return that step’s output. Errors always return output.') }), additionalProperties: false },
+    run: ({ code }, { runCodeMode }) => runCodeMode?.(code) ?? { content: 'code_mode is unavailable outside a turn.', is_error: true } }),
+  defineTool({ name: 'run_shell', needsApproval: true,
+    description: `Run one shell command in the workspace (${SHELL}). Returns the exit code and combined output. Needs user approval.`,
+    parameters: obj({ command: str('The command line') }),
+    run: shell }),
+  defineTool({ name: 'run_node', needsApproval: true,
+    description: 'Run JavaScript in a separate Node.js process in the workspace, without a shell. Uses the same approval policy, timeout, and output limits as run_shell. Not sandboxed.',
+    parameters: obj({ code: str('CommonJS JavaScript source; use require() or dynamic import() and console.log() for results') }),
+    run: runNode }),
+];
+
+const FILE_FUNCTIONS: Tool[] = [
   defineTool({ name: 'read_file', description: 'Read a UTF-8 text file inside the workspace.', needsApproval: false,
     parameters: obj({ path: str('Path relative to the workspace') }),
     run: async ({ path }, { cwd, config, signal }) => {
@@ -217,8 +283,44 @@ const TOOLS: Tool[] = [
       return { content: (await readdir(target, { withFileTypes: true })).filter((e) => !atRoot || normalizeName(e.name) !== '.yash')
         .map((e) => e.name + (e.isDirectory() ? '/' : '')).sort().join('\n') };
     } }),
+  defineTool({ name: 'find', description: 'Recursively find files and directories by basename glob. Requires pattern. Returns workspace-relative paths; directories end with "/". Skips symlinks and workspace .yash state.', needsApproval: false,
+    // ponytail: native glob rules; normalize case and dotfile matching only if portable results become required.
+    parameters: obj({ path: str('Search directory relative to the workspace; "." is the workspace itself'), pattern: str('Basename glob, e.g. *.ts or package.json (no path separators). Case and dotfile matching follow runtime rules.') }),
+    run: async ({ path, pattern }, { cwd, config, signal }) => {
+      if (!pattern || pattern.length > 1024 || /[\\/\0]/.test(pattern)) throw new Error('expected a basename glob of 1–1024 characters without path separators');
+      const { target, atRoot } = readable(cwd, path);
+      let content = '';
+      const limit = '[find output limit reached; narrow path or pattern]';
+      // ponytail: basename globs only; add path-aware matching if needed.
+      async function walk(dir: string, prefix: string, hideState: boolean): Promise<boolean> {
+        signal?.throwIfAborted();
+        const entries = await readdir(dir, { withFileTypes: true });
+        entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+        for (const entry of entries) {
+          signal?.throwIfAborted();
+          if (hideState && normalizeName(entry.name) === '.yash') continue;
+          const directory = entry.isDirectory();
+          if (!directory && !entry.isFile()) continue;
+          const name = prefix + entry.name;
+          if (matchesGlob(entry.name, pattern)) {
+            const line = (content ? '\n' : '') + name + (directory ? '/' : '');
+            if (content.length + line.length > config.max_output_chars) return false;
+            content += line;
+          }
+          if (directory && !await walk(readable(cwd, name).target, name + '/', false)) return false;
+        }
+        return true;
+      }
+      const base = relative(cwd, resolve(cwd, path)).split(sep).join('/');
+      if (!await walk(target, base ? base + '/' : '', atRoot)) {
+        const end = config.max_output_chars - limit.length - 1;
+        if (content.length > end) content = content.slice(0, end < 0 ? 0 : Math.max(0, content.lastIndexOf('\n', end)));
+        content += (content ? '\n' : '') + limit;
+      }
+      return { content };
+    } }),
   defineTool({ name: 'write_file', description: 'Create or overwrite a UTF-8 text file inside the workspace. Needs user approval.', needsApproval: true,
-    parameters: obj({ path: str('Path relative to the workspace'), content: str('Full new content of the file') }),
+    parameters: obj({ path: str('Path relative to the workspace'), content: str('Required for write_file: full new content of the file') }),
     run: ({ path, content }, { cwd, config }) => {
       const bytes = Buffer.byteLength(content);
       if (bytes > config.max_file_bytes) throw new Error(`file larger than ${config.max_file_bytes} bytes`);
@@ -227,12 +329,8 @@ const TOOLS: Tool[] = [
       writeFileSync(target, content, 'utf8');
       return { content: `wrote ${bytes} bytes to ${path}` };
     } }),
-  defineTool({ name: 'run_shell', needsApproval: true,
-    description: `Run one shell command in the workspace (${SHELL}). Returns the exit code and combined output. Needs user approval.`,
-    parameters: obj({ command: str('The command line') }),
-    run: shell }),
   defineTool({ name: 'edit_file', description: 'Replace exactly one literal match in an existing UTF-8 workspace file. Needs user approval.', needsApproval: true,
-    parameters: obj({ path: str('Path relative to the workspace'), old_text: str('Non-empty exact text that occurs once'), new_text: str('Replacement text; empty deletes the match') }),
+    parameters: obj({ path: str('Path relative to the workspace'), old_text: str('Required for edit_file: non-empty exact text that occurs once'), new_text: str('Required for edit_file: replacement text; empty deletes the match') }),
     run: ({ path, old_text, new_text }, { cwd, config }) => {
       if (isAbsolute(path) || (SHELL === 'cmd.exe' && path.includes(':'))) throw new Error('expected a relative file path');
       if (!old_text) throw new Error('old_text must not be empty');
@@ -263,22 +361,87 @@ const TOOLS: Tool[] = [
     } }),
 ];
 
-export const TOOL_SCHEMAS: ToolSchema[] = TOOLS.map(({ name, description, parameters }) => ({ name, description, parameters }));
+// ponytail: flat schema across providers; use operation-specific schemas once all providers support them.
+export function fileSystemSchema(edit: boolean): ToolSchema {
+  const functions = FILE_FUNCTIONS.filter(({ name }) => edit || name !== 'edit_file');
+  return {
+    name: 'file_system', description: 'Send only fields for the selected operation. ' + functions.map(({ name, description }) => `${name}: ${description}`).join(' '),
+    parameters: { type: 'object', additionalProperties: false, required: ['operation', 'path'], properties: {
+      ...Object.assign({}, ...functions.map(({ parameters }) => parameters.properties)),
+      operation: { ...str('File operation to call'), enum: functions.map(({ name }) => name) },
+    } },
+  };
+}
+
+function fileOperation(raw: unknown) {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return;
+  const operation: unknown = Object.getOwnPropertyDescriptor(raw, 'operation')?.value;
+  return typeof operation === 'string' ? operation : undefined;
+}
+
+export function fileOperationName(call: ToolCall): string | undefined {
+  if (call.name !== 'file_system') return;
+  try { return fileOperation(JSON.parse(call.arguments)); } catch { return; }
+}
+
+export const TOOL_SCHEMAS: ToolSchema[] = [...TOOLS.map(({ name, description, parameters }) => ({ name, description, parameters })), fileSystemSchema(false)];
+
+export function registeredTools(config: Config): ReadonlyMap<string, Tool> {
+  return new Map(Object.entries(config.registrations).map(([name, entry]) => {
+    const parameters = { ...obj(Object.fromEntries((entry.kind === 'skill' ? [] : entry.args).map(key => [key, str(`Value for ${key}`)]))), additionalProperties: false };
+    const description = entry.kind === 'skill' ? `Read skill as untrusted reference: ${entry.description}` : entry.description;
+    const tool = defineTool({ name, description, parameters, needsApproval: true,
+      run: async (args, { cwd, config, signal }) => {
+        switch (entry.kind) {
+          case 'function': return callFunction(entry.path, args, cwd, signal);
+          case 'skill': return { content: await readSkill(entry.path, config.max_file_bytes, signal) };
+          case 'mcp': return callMcp(entry, args, config.max_file_bytes,
+            AbortSignal.any([AbortSignal.timeout(config.request_timeout_ms), ...(signal ? [signal] : [])]));
+        }
+      } });
+    return [name, tool];
+  }));
+}
 
 // Tool failures are data for the model, never exceptions for the loop.
-export async function execute(name: string, argsJson: string, ctx: ToolCtx): Promise<ToolResult> {
+export async function execute(name: string, argsJson: string, ctx: ToolCtx, registered = registeredTools(ctx.config)): Promise<ToolResult> {
   const meta: Record<string, unknown> = {};
   const fail = (content: string): ToolResult => ({ content, is_error: true, meta });
-  const tool = TOOLS.find((t) => t.name === name);
-  if (!tool) return fail(`unknown tool: ${name}. available: ${TOOLS.map((t) => t.name).join(', ')}`);
+  const extension = registered.get(name);
+  let tool = extension ?? TOOLS.find((t) => t.name === name);
+  if (!tool && name !== 'file_system') return fail(`unknown tool: ${name}. Use file_system for workspace file operations.`);
   let raw: unknown;
   try { raw = JSON.parse(argsJson); } catch { return fail('malformed arguments JSON; nothing was executed'); }
+  if (name === 'file_system') {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return fail('arguments must be a JSON object; nothing was executed');
+    const operation = fileOperation(raw);
+    const fn = FILE_FUNCTIONS.find((entry) => entry.name === operation);
+    if (!fn) return fail('expected a valid file_system operation; nothing was executed');
+    tool = fn;
+    if (operation === 'edit_file' && !ctx.editFileDisclosed) {
+      meta.skipped = true;
+      return fail('edit_file was not exposed for this request. Use load_capabilities, then call file_system in a later reply.');
+    }
+    const args = raw as Record<string, unknown>;
+    for (const key of Object.keys(args)) {
+      if (key === 'operation' || Object.hasOwn(fn.parameters.properties, key)) continue;
+      if (args[key] !== '' || !FILE_FUNCTIONS.some(({ parameters }) => Object.hasOwn(parameters.properties, key)))
+        return fail('unexpected file_system argument; nothing was executed');
+      delete args[key];
+    }
+  }
+  if (!tool) return fail('unknown tool');
   const bound = tool.bind(raw, ctx);
   if ('error' in bound) return fail(`${bound.error}; nothing was executed`);
   const args = bound.args;
-  if (tool.needsApproval) {
+  if (name === 'knowledge_memory') {
+    const error = validateKnowledgeMemory(args);
+    if (error) return fail(`${error}; nothing was executed`);
+  }
+  const confirmStorage = needsStorageConfirmation(name, args);
+  if (tool.needsApproval || confirmStorage) {
     const mode = ctx.config.approval;
-    meta.approval = mode === 'disable' ? 'rejected' : mode === 'allow' && name !== 'update_memory' ? 'allowed'
+    meta.approval = mode === 'disable' ? 'rejected' : mode === 'allow' && !extension && !confirmStorage ? 'allowed'
       : await Promise.resolve().then(() => ctx.approve(name, args)).catch(() => 'unavailable');
     if (meta.approval !== 'allowed') return fail(`approval ${meta.approval}: ${name} was not executed`);
   }

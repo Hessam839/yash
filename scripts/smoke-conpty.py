@@ -61,9 +61,8 @@ def smoke(work, tui):
         if tui:
             expect(r'Start a conversation')
             child.write('create a hello file\r')
-        for tool in ('write_file', 'run_shell'):
-            expect(rf'allow {tool}' if tui else rf'Allow {tool}')
-            expect(r'\(1/2/3\)')
+        for tool in ('file_system', 'run_shell'):
+            expect(rf'(?is)allow {tool}.*?\(1/2/3\)')
             child.write('1' if tui else '1\r')
         expect(r'Created hello\.txt')
         if tui:
@@ -83,8 +82,9 @@ def smoke(work, tui):
         events = json.loads(log)
         assert events[-1]['payload']['reason'] == 'done'
         results = [e['payload'] for e in events if e['type'] == 'tool/result']
-        assert [p['name'] for p in results] == ['write_file', 'run_shell']
-        assert all(not p['is_error'] and p['meta']['approval'] == 'allowed' for p in results)
+        assert [p['name'] for p in results] == ['file_system', 'load_capabilities', 'run_shell']
+        assert all(not p['is_error'] for p in results)
+        assert [p['meta'].get('approval') for p in results] == ['allowed', None, 'allowed']
     finally:
         child.close(force=True)
 

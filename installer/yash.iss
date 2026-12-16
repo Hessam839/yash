@@ -1,6 +1,6 @@
 #define AppName "YASH"
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #error "Pass /DAppVersion=<package.json version>"
 #endif
 #ifndef PayloadDir
   #error "Pass /DPayloadDir=<absolute payload directory>"

@@ -4,13 +4,15 @@ import { DEFAULTS } from '../src/config.ts';
 import { TOOL_SCHEMAS, execute, type ToolCtx } from '../src/tools.ts';
 
 const expected: Record<string, string[]> = {
+  load_capabilities: ['capabilities'],
+  list_capabilities: [],
   ask_user: ['question', 'options'],
   update_memory: ['scope', 'note'],
-  read_file: ['path'],
-  list_dir: ['path'],
-  write_file: ['path', 'content'],
+  knowledge_memory: ['operation', 'scope', 'kind'],
+  code_mode: ['code'],
   run_shell: ['command'],
-  edit_file: ['path', 'old_text', 'new_text'],
+  run_node: ['code'],
+  file_system: ['operation', 'path'],
 };
 
 test('tool schemas publish the expected fields', () => {
@@ -20,11 +22,12 @@ test('tool schemas publish the expected fields', () => {
     assert.ok(fields, `unexpected tool: ${schema.name}`);
     assert.equal(schema.parameters.type, 'object', schema.name);
     assert.deepEqual(schema.parameters.required, fields, schema.name);
-    assert.deepEqual(Object.keys(schema.parameters.properties), fields, schema.name);
+    const optional = schema.name === 'file_system' ? ['content', 'pattern'] : schema.name === 'knowledge_memory' ? ['value'] : [];
+    assert.deepEqual(Object.keys(schema.parameters.properties).sort(), [...fields, ...optional].sort(), schema.name);
     for (const field of fields) {
       const property = schema.parameters.properties[field];
-      assert.equal(property.type, field === 'options' ? 'array' : 'string', `${schema.name}.${field}`);
-      if (field === 'options') assert.deepEqual(property.items, { type: 'string' });
+      assert.equal(property.type, field === 'options' || field === 'capabilities' ? 'array' : 'string', `${schema.name}.${field}`);
+      if (field === 'options' || field === 'capabilities') assert.deepEqual(property.items, { type: 'string' });
       assert.equal(typeof schema.parameters.properties[field].description, 'string');
       assert.ok(schema.parameters.properties[field].description.length > 0);
     }
@@ -38,10 +41,10 @@ test('invalid arguments fail before approval and tool execution', async () => {
     config: DEFAULTS,
     approve: async () => { approvals++; return 'allowed'; },
   };
-  for (const args of ['[]', 'null', '"text"', '{', '{}', '{"path":4,"content":"x"}']) {
-    const result = await execute('write_file', args, ctx);
+  for (const args of ['[]', 'null', '"text"', '{', '{}', '{"operation":"constructor"}', '{"operation":"write_file","path":4,"content":"x"}', '{"operation":"write_file","path":"x"}']) {
+    const result = await execute('file_system', args, ctx);
     assert.equal(result.is_error, true, args);
-    assert.match(result.content, /arguments must be a JSON object|malformed arguments JSON|must be a string/);
+    assert.match(result.content, /arguments must be a JSON object|malformed arguments JSON|must be a string|valid file_system operation/);
     assert.equal(approvals, 0, `approval called for ${args}`);
   }
 });
@@ -57,11 +60,15 @@ test('ask_user rejects invalid choices and never guesses when input is unavailab
   assert.match((await ask(['One', 'Two'])).content, /No user choice received/);
 });
 
-test('required-field validation does not reject additional properties', async () => {
-  const result = await execute('read_file', JSON.stringify({ path: 'missing-fixture', extra: 7 }), {
-    cwd: '.', config: DEFAULTS, approve: async () => 'allowed',
-  });
-  // The extra property passes schema validation; execution reaches the ordinary file lookup.
-  assert.equal(result.is_error, true);
-  assert.match(result.content, /ENOENT/);
+test('file operations reject extra fields and are not callable as standalone tools', async () => {
+  const ctx: ToolCtx = { cwd: '.', config: DEFAULTS, approve: async () => assert.fail('unexpected approval') };
+  const list = (fields: object) => execute('file_system', JSON.stringify({ operation: 'list_dir', path: '.', ...fields }), ctx);
+  assert.deepEqual(await list({ content: '', old_text: '', new_text: '' }), await list({}));
+  assert.equal((await list({ content: '' })).is_error, false);
+  for (const fields of [{ extra: '' }, { content: 'unexpected' }, { content: null }]) {
+    assert.match((await list(fields)).content, /unexpected file_system argument/);
+  }
+  for (const name of ['read_file', 'list_dir', 'find', 'write_file', 'edit_file']) {
+    assert.match((await execute(name, '{}', ctx)).content, /unknown tool/);
+  }
 });

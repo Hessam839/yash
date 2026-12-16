@@ -84,7 +84,9 @@ export class Store {
   }
 
   conversation(sessionId: string): EventRow[] {
-    const rows = this.db.prepare('SELECT * FROM conversation WHERE session_id = ? ORDER BY seq').all(sessionId) as EventRow[];
+    const rows = this.db.prepare(`SELECT c.* FROM conversation c WHERE c.session_id = ? AND NOT (
+      c.type = 'tool/result' AND EXISTS (SELECT 1 FROM events e WHERE e.session_id = c.session_id AND e.seq = c.seq
+        AND json_type(e.payload, '$.parent_call_id') = 'text')) ORDER BY c.seq`).all(sessionId) as EventRow[];
     return rows.map((r) => ({ ...r, payload: JSON.parse(r.payload) }));
   }
 

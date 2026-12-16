@@ -80,7 +80,10 @@ options: --yes  --json  --session id  --cwd dir  --config file  --db path  --scr
   tuiStep: (step: number, max: number) => `Step ${step}/${max}`,
   tuiAsk: (tool: string) => `? allow ${tool} with this input?`,
   themeSaveFailed: 'Could not save theme. Previous theme kept.',
-  memoryApproval: (args: Record<string, unknown>) => `Save this memory note?\n${JSON.stringify(args, null, 2)}\n1 Allow once | 2 Deny`,
+  memoryApproval: (tool: string, args: Record<string, unknown>) => {
+    const action = tool === 'update_memory' ? 'Save this memory note?' : `${args.operation === 'clear' ? 'Clear' : 'Replace'} the entire ${args.scope} ${args.kind} document?`;
+    return `${action}\n${JSON.stringify(args, null, 2)}\n1 Allow once | 2 Deny`;
+  },
   modelLoading: 'Loading provider models…',
   modelTitle: 'Model | ↑/↓ | Enter | Esc',
   modelPosition: (i: number, count: number) => `Model ${i} of ${count} | * active | ? context unknown`,

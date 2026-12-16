@@ -11,7 +11,7 @@ import { recover, reviewApproval, runTurn, sessionCommand, startSession } from '
 import { sessionMetrics } from './metrics.ts';
 import { openai } from './openai.ts';
 import { HttpProvider, ScriptedProvider, type Wire } from './provider.ts';
-import { approvalKey, detectCliTools, type Approval, type AskUser } from './tools.ts';
+import { approvalKey, approvalLabel, detectCliTools, needsStorageConfirmation, type Approval, type AskUser } from './tools.ts';
 import { runTui } from './tui.ts';
 import { handleChatCommand } from './chat-commands.ts';
 import type { Attachment, Provider } from './types.ts';
@@ -174,15 +174,15 @@ if (!store) {
   const approve = async (tool: string, args: Record<string, unknown>, input: string): Promise<Approval> => {
     if (!process.stdin.isTTY) return 'unavailable';
     const signal = controller.signal;
-    if (tool === 'update_memory') {
-      const message = `\n${visible(T.memoryApproval(args))}\n${choicePrompt(2)}`;
+    if (needsStorageConfirmation(tool, args)) {
+      const message = `\n${visible(T.memoryApproval(tool, args))}\n${choicePrompt(2)}`;
       return await choose(message, 2, signal) === 1 && !signal.aborted ? 'allowed' : 'rejected';
     }
     const key = approvalKey(tool, args);
     if (signal.aborted) return 'rejected';
     if (grants.has(key)) return 'allowed';
     const review = config.approval === 'smart' ? await reviewApproval(getProvider(), input, tool, args, signal) : undefined;
-    const choice = await choose(T.approve(tool, visible(JSON.stringify(args, null, 2)), review), 3, signal, true);
+    const choice = await choose(T.approve(visible(approvalLabel(config, tool)), visible(JSON.stringify(args, null, 2)), review), 3, signal, true);
     if (signal.aborted) return 'rejected';
     if (choice === 2) grants.add(key);
     return choice === 1 || choice === 2 ? 'allowed' : 'rejected';

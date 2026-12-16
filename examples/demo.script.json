@@ -2,10 +2,23 @@
   {
     "tool_calls": [
       {
-        "name": "write_file",
+        "name": "file_system",
         "arguments": {
+          "operation": "write_file",
           "path": "hello.txt",
           "content": "hello world!"
+        }
+      }
+    ]
+  },
+  {
+    "tool_calls": [
+      {
+        "name": "load_capabilities",
+        "arguments": {
+          "capabilities": [
+            "run_shell"
+          ]
         }
       }
     ]

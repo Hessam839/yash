@@ -28,14 +28,14 @@ async function measure(wire: typeof openai, task: typeof tasks[number]) {
     const http = new HttpProvider(wire, config, key!);
     // Never expose shell execution to the live model. Approval also validates every edit.
     const provider = { api: wire.api, model: http.model, complete: (...[messages, tools, delta, signal]: Parameters<HttpProvider['complete']>) =>
-      http.complete(messages, tools.filter(({ name }) => name === 'read_file' || name === 'edit_file'), delta, signal) };
+      http.complete(messages, tools.filter(({ name }) => ['file_system', 'load_capabilities'].includes(name)), delta, signal) };
     const names = Array.from({ length: 10 }, (_, i) => `${task.name}-${i + 1}.mjs`);
     for (const name of names) writeFileSync(join(cwd, name), `export default (n) => ${task.before};\n`);
-    const prompt = `Refactor a ten-module JavaScript fixture. Files in order: ${names.join(', ')}. For each file, use read_file, edit_file, then read_file again to verify. Replace exactly ${JSON.stringify(task.before)} with ${JSON.stringify(task.after)}. Benchmark requires EXACTLY ONE tool call per reply: do not parallelize or batch calls. This means 30 consecutive tool replies. Do not write tests or run commands; an external test will import every module with input 3. After the final verification, finish with STATUS: DONE.`;
+    const prompt = `Refactor a ten-module JavaScript fixture. First call load_capabilities for edit_file. Files in order: ${names.join(', ')}. For each file, call file_system with operation read_file, edit_file, then read_file again to verify. Replace exactly ${JSON.stringify(task.before)} with ${JSON.stringify(task.after)}. Benchmark requires EXACTLY ONE tool call per reply: do not parallelize or batch calls. This means 31 consecutive tool replies. Do not write tests or run commands; an external test will import every module with input 3. After the final verification, finish with STATUS: DONE.`;
     const sid = startSession(store, provider.model, cwd);
     const started = Date.now();
     const turn = await runTurn({ cwd, store, provider, sessionId: sid, config, signal: AbortSignal.timeout(480_000),
-      approve: async (name, args) => name === 'edit_file' && typeof args.path === 'string' && names.includes(args.path)
+      approve: async (name, args) => name === 'file_system' && args.operation === 'edit_file' && typeof args.path === 'string' && names.includes(args.path)
         && args.old_text === task.before && args.new_text === task.after ? 'allowed' : 'rejected',
     }, prompt);
     const files_correct = names.every((name) => readFileSync(join(cwd, name), 'utf8') === `export default (n) => ${task.after};\n`);

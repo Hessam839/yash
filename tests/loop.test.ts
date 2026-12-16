@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULTS } from '../src/config.ts';
@@ -20,7 +20,74 @@ function setup(steps: ScriptStep[], extra: Partial<RunOpts> = {}) {
   return { cwd, store, provider, sessionId, opts, types, last };
 }
 const call = (name: string, args: unknown) => ({ name, arguments: args });
-const readA = call('read_file', { path: 'a.txt' });
+const readA = call('file_system', { operation: 'read_file', path: 'a.txt' });
+
+test('loop: capability disclosure starts next request, resets next turn, and grants no approval', async () => {
+  const load = (...capabilities: string[]) => call('load_capabilities', { capabilities });
+  const edit = call('file_system', { operation: 'edit_file', path: 'marker.txt', old_text: 'before', new_text: 'after' });
+  const done = { content: 'STATUS: DONE' };
+  const approvals: string[] = [];
+  const s = setup([
+    { tool_calls: [load('edit_file', 'constructor'), edit] },
+    { tool_calls: [load('edit_file', 'run_node'), edit] },
+    { tool_calls: [edit] }, done,
+    { tool_calls: [edit] }, done,
+  ], { approve: async (name) => { approvals.push(name); return 'rejected'; } });
+  const editExposed: boolean[] = [];
+  const complete = s.provider.complete.bind(s.provider);
+  s.provider.complete = (messages, tools, delta) => {
+    editExposed.push(tools.some(t => t.name === 'file_system' && t.parameters.properties.operation.enum?.includes('edit_file')));
+    return complete(messages, tools, delta);
+  };
+  writeFileSync(join(s.cwd, 'marker.txt'), 'before');
+  try {
+    assert.equal((await runTurn(s.opts, 'edit marker')).reason, 'done');
+    assert.equal((await runTurn(s.opts, 'check next turn')).reason, 'done');
+    const events = s.store.events(s.sessionId);
+    const headers = events.filter((e) => e.type === 'request/header');
+    assert.deepEqual(editExposed, [false, false, true, true, false, false]);
+    assert.deepEqual(headers.map((e) => e.payload.tools.includes('run_node')), editExposed);
+    assert.ok(headers.every((e) => e.payload.tools.includes('file_system') && !e.payload.tools.includes('edit_file')));
+    assert.ok(headers.every((e) => !e.payload.tools.includes('run_shell') && !e.payload.tools.includes('update_memory')));
+    const results = events.filter((e) => e.type === 'tool/result').map((e) => e.payload);
+    assert.deepEqual(results.map((p) => p.is_error), [true, true, false, true, true, true]);
+    assert.deepEqual(results.map((p) => p.meta.skipped ?? false), [false, true, false, true, false, true]);
+    assert.deepEqual(approvals, ['file_system']);
+    assert.equal(readFileSync(join(s.cwd, 'marker.txt'), 'utf8'), 'before');
+  } finally { s.store.close(); }
+});
+
+test('loop: code_mode filters outputs, checks exposure before effects, and stops on denial', async () => {
+  const load = (...capabilities: string[]) => call('load_capabilities', { capabilities });
+  const batch = (...steps: object[]) => call('code_mode', { code: JSON.stringify(steps) });
+  const write = call('file_system', { operation: 'write_file', path: 'marker.txt', content: 'changed' });
+  const registered = call('ext_inspect', {});
+  const denied = batch({ ...readA, keep: true }, registered, write);
+  let approvals = 0;
+  const s = setup([
+    { tool_calls: [load('code_mode'), denied] },
+    { tool_calls: [batch(write, registered), load('ext_inspect')] },
+    { tool_calls: [batch(readA, registered), denied] },
+    { content: 'STATUS: DONE' },
+  ], { approve: async (name) => { assert.equal(name, 'ext_inspect'); return ++approvals === 1 ? 'allowed' : 'rejected'; } });
+  s.opts.config = { ...DEFAULTS, approval: 'allow', registrations: {
+    ext_inspect: { kind: 'skill', path: join(s.cwd, 'a.txt'), description: 'Read a note' },
+  } };
+  writeFileSync(join(s.cwd, 'a.txt'), 'kept output');
+  try {
+    assert.equal((await runTurn(s.opts, 'batch calls')).reason, 'done');
+    assert.equal(approvals, 2);
+    assert.equal(existsSync(join(s.cwd, 'marker.txt')), false);
+    const events = s.store.events(s.sessionId);
+    const results = events.filter(e => e.type === 'tool/result').map(e => e.payload);
+    const child = results.filter(p => p.parent_call_id);
+    assert.deepEqual(child.map(p => p.name), ['file_system', 'ext_inspect', 'file_system', 'ext_inspect']);
+    assert.equal(child[1].content, 'kept output');
+    assert.doesNotMatch(results.find(p => p.name === 'code_mode' && !p.is_error).content, /kept output/);
+    assert.match(results.at(-1)?.content, /kept output[\s\S]*approval rejected/);
+    assert.ok(!history(events).some(m => m.role === 'tool' && child.some(p => p.call_id === m.tool_call_id)));
+  } finally { s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
+});
 
 test('loop: runtime paths, CLI inventory and live settings reach the model without exposing secrets', async () => {
   const bin = mkdtempSync(join(tmpdir(), 'yash-bin-'));
@@ -82,7 +149,7 @@ test('loop: the system message names the real shell', () => {
 });
 
 test('loop: tool call then final answer; events are ordered and calls are paired', async () => {
-  const s = setup([{ tool_calls: [call('write_file', { path: 'a.txt', content: 'درود' })] }, { content: 'نوشته شد.\nSTATUS: DONE' }]);
+  const s = setup([{ tool_calls: [call('file_system', { operation: 'write_file', path: 'a.txt', content: 'درود' })] }, { content: 'نوشته شد.\nSTATUS: DONE' }]);
   const r = await runTurn(s.opts, 'فایل را بساز');
   assert.deepEqual({ reason: r.reason, steps: r.steps }, { reason: 'done', steps: 2 });
   assert.equal(readFileSync(join(s.cwd, 'a.txt'), 'utf8'), 'درود');
@@ -96,8 +163,8 @@ test('loop: tool call then final answer; events are ordered and calls are paired
 });
 
 test('loop: adjacent reads overlap, with ordered results and writes as barriers', async () => {
-  const writeA = call('write_file', { path: 'a.txt', content: 'new' });
-  const list = call('list_dir', { path: '.' });
+  const writeA = call('file_system', { operation: 'write_file', path: 'a.txt', content: 'new' });
+  const list = call('file_system', { operation: 'list_dir', path: '.' });
   const s = setup([{ tool_calls: [readA, list, writeA, readA, list] }, { content: 'STATUS: DONE' }]);
   writeFileSync(join(s.cwd, 'a.txt'), 'old');
   try {
@@ -136,7 +203,7 @@ test('loop: stopping is not success; the last line decides', async () => {
 });
 
 test('loop: step limit ends the turn with an explicit reason (CT-05)', async () => {
-  const steps = [1, 2, 3, 4].map((n) => ({ tool_calls: [call('list_dir', { path: '.' }), call('read_file', { path: `${n}.txt` })] }));
+  const steps = [1, 2, 3, 4].map((n) => ({ tool_calls: [call('file_system', { operation: 'list_dir', path: '.' }), call('file_system', { operation: 'read_file', path: `${n}.txt` })] }));
   const s = setup(steps, { config: { ...DEFAULTS, max_steps: 3 } });
   const r = await runTurn(s.opts, 'x');
   assert.deepEqual({ reason: r.reason, detail: r.detail, steps: r.steps }, { reason: 'max_steps', detail: '3', steps: 3 });
@@ -156,7 +223,7 @@ test('loop: identical call with identical result is nudged once, then stopped', 
 });
 
 test('loop: repeat guard skips remaining tools in the same step without orphaning calls', async () => {
-  const s = setup([{ tool_calls: [readA, readA, call('write_file', { path: 'marker.txt', content: 'unexpected' })] }],
+  const s = setup([{ tool_calls: [readA, readA, call('file_system', { operation: 'write_file', path: 'marker.txt', content: 'unexpected' })] }],
     { config: { ...DEFAULTS, approval: 'allow', repeat_limit: 1 } });
   const result = await runTurn(s.opts, 'x');
   assert.equal(result.reason, 'stuck');
@@ -165,11 +232,11 @@ test('loop: repeat guard skips remaining tools in the same step without orphanin
   assert.equal(s.types().filter((type) => type === 'tool/call').length, 2);
   const last = s.last('tool/result');
   assert.equal(last.meta.skipped, true);
-  assert.equal(last.name, 'write_file');
+  assert.equal(last.name, 'file_system');
 });
 
 test('loop: a truncated reply is logged but its tool calls never run and it never enters history', async () => {
-  const s = setup([{ content: 'در حال نوشتن', tool_calls: [call('write_file', { path: 'a.txt', content: 'نیمه' })], finish_reason: 'length' }]);
+  const s = setup([{ content: 'در حال نوشتن', tool_calls: [call('file_system', { operation: 'write_file', path: 'a.txt', content: 'نیمه' })], finish_reason: 'length' }]);
   const r = await runTurn(s.opts, 'x');
   assert.deepEqual({ reason: r.reason, detail: r.detail }, { reason: 'length', detail: 'length' });
   assert.equal(existsSync(join(s.cwd, 'a.txt')), false);
@@ -179,7 +246,7 @@ test('loop: a truncated reply is logged but its tool calls never run and it neve
 });
 
 test('loop: a reply that ended for any other reason (refusal, cut stream) is a visible provider error', async () => {
-  const s = setup([{ content: 'نمی‌توانم', tool_calls: [call('write_file', { path: 'a.txt', content: 'x' })], finish_reason: 'refusal' }]);
+  const s = setup([{ content: 'نمی‌توانم', tool_calls: [call('file_system', { operation: 'write_file', path: 'a.txt', content: 'x' })], finish_reason: 'refusal' }]);
   const r = await runTurn(s.opts, 'x');
   assert.deepEqual({ reason: r.reason, detail: r.detail }, { reason: 'provider_error', detail: 'refusal' });
   assert.equal(existsSync(join(s.cwd, 'a.txt')), false);
@@ -197,7 +264,7 @@ test('loop: provider failure and empty reply end the turn visibly (CT-04)', asyn
 
 test('loop: tool errors are data and the loop continues (CT-02, CT-03)', async () => {
   const s = setup([
-    { tool_calls: [call('delete_all', {}), { name: 'write_file', arguments: '{"path":' }] },
+    { tool_calls: [call('delete_all', {}), { name: 'file_system', arguments: '{"operation":"write_file","path":' }] },
     { content: 'STATUS: BLOCKED ابزار نبود' },
   ]);
   const r = await runTurn(s.opts, 'x');
@@ -212,7 +279,7 @@ test('loop: tool errors are data and the loop continues (CT-02, CT-03)', async (
 test('loop: cancel between tools keeps every call paired (CT-01); the next request is rebuilt from the log (CT-07)', async () => {
   const controller = new AbortController();
   const s = setup(
-    [{ tool_calls: [call('write_file', { path: 'a.txt', content: '1' }), call('write_file', { path: 'b.txt', content: '2' })] }, { content: 'STATUS: DONE' }],
+    [{ tool_calls: [call('file_system', { operation: 'write_file', path: 'a.txt', content: '1' }), call('file_system', { operation: 'write_file', path: 'b.txt', content: '2' })] }, { content: 'STATUS: DONE' }],
     { signal: controller.signal, approve: async () => { controller.abort(); return 'allowed'; } });
   assert.equal((await runTurn(s.opts, 'x')).reason, 'cancelled');
   assert.equal(existsSync(join(s.cwd, 'a.txt')), false); // cancellation during approval prevents the effect
@@ -229,13 +296,16 @@ test('loop: cancel between tools keeps every call paired (CT-01); the next reque
 
 test('loop: cancellation stops a running shell on the last allowed step', { timeout: 15_000 }, async () => {
   const controller = new AbortController();
-  const s = setup([{ tool_calls: [call('run_shell', { command: `"${process.execPath}" -e "setTimeout(()=>{},60000)"` })] }], {
-    config: { ...DEFAULTS, max_steps: 1 }, signal: controller.signal,
+  const s = setup([
+    { tool_calls: [call('load_capabilities', { capabilities: ['run_shell'] })] },
+    { tool_calls: [call('run_shell', { command: `"${process.execPath}" -e "setTimeout(()=>{},60000)"` })] },
+  ], {
+    config: { ...DEFAULTS, max_steps: 2 }, signal: controller.signal,
     approve: async () => { setTimeout(() => controller.abort(), 200); return 'allowed'; },
   });
   const result = await runTurn(s.opts, 'x');
   assert.equal(result.reason, 'cancelled');
-  assert.equal(result.steps, 1);
+  assert.equal(result.steps, 2);
   assert.match(s.last('tool/result').content, /exit_code: cancelled/);
 });
 
@@ -247,12 +317,14 @@ test('loop: after a crash, an interrupted tool is recorded as UNKNOWN and nothin
   s.store.append(s.sessionId, 'user/message', { content: 'x' });
   s.store.append(s.sessionId, 'assistant/message', { content: '', tool_calls: calls });
   s.store.append(s.sessionId, 'tool/call', { call_id: 'c1', name: 'write_file', arguments: calls[0].arguments });
-  // the process dies here: c1 was started, c2 was not
+  s.store.append(s.sessionId, 'tool/call', { call_id: 'step1', parent_call_id: 'c1', name: 'file_system', arguments: '{}' });
+  // the process dies here: c1 and its child were started, c2 was not
 
   assert.equal(recover(s.store, s.sessionId), true);
   const results = s.store.events(s.sessionId).filter((e) => e.type === 'tool/result').map((e) => e.payload);
-  assert.deepEqual(results.map((p) => [p.call_id, p.meta.unknown]), [['c1', true], ['c2', false]]);
-  assert.match(results[0].content, /UNKNOWN/);
+  assert.deepEqual(results.map((p) => [p.call_id, p.meta.unknown]), [['step1', true], ['c1', true], ['c2', false]]);
+  assert.equal(results[0].parent_call_id, 'c1');
+  assert.match(results[1].content, /UNKNOWN/);
   assert.equal(s.last('turn/end').reason, 'interrupted');
   assert.equal(readFileSync(join(s.cwd, 'marker.txt'), 'utf8'), 'قبل');
   assert.equal(recover(s.store, s.sessionId), false); // idempotent

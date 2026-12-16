@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.3.0
+
+- Add `code_mode` and its skill guide for bounded JSON batches with per-step approvals and compact output.
+- Group workspace operations under `file_system` and add recursive basename glob search. Case and dotfile matching follow the runtime.
+- Add `load_capabilities` for per-turn tool discovery. Deferred capabilities become callable on the next model request; loading does not grant approval.
+- Add `run_node` for CommonJS execution in Node.js without a shell, under the same approval, timeout, and output limits as `run_shell`.
+- Add `knowledge_memory` for project and global Markdown documents. Replacing or clearing a document requires confirmation even with `--yes`.
+- Register local functions, MCP tools, and skill files in trusted configuration. CLI and TUI approval prompts show the configured target.
+- Harden workspace path checks against symlink escapes, cap provider error bodies, and fix rendering at zero width.
+
 ## 1.2.1
 
 - Add `update_memory`: the model proposes one note; each append needs explicit confirmation, even with `--yes`. Project and global scopes.

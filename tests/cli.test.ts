@@ -8,7 +8,7 @@ import { Store } from '../src/db.ts';
 import type { ScriptStep } from '../src/provider.ts';
 
 const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts');
-const WRITE: ScriptStep = { tool_calls: [{ name: 'write_file', arguments: { path: 'سلام.txt', content: 'درود' } }] };
+const WRITE: ScriptStep = { tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: 'سلام.txt', content: 'درود' } }] };
 
 function workspace(steps: ScriptStep[]) {
   const cwd = mkdtempSync(join(tmpdir(), 'yash-cli-'));
@@ -92,16 +92,16 @@ test('cli: piped chat cannot change approval mode', () => {
 });
 
 test('cli: human mode streams model text (Persian data included) to stdout and prints English log, metrics and sessions', () => {
-  const w = workspace([{ tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] }, { content: 'پوشه یک فایل دارد.\nSTATUS: DONE' }]);
+  const w = workspace([{ tool_calls: [{ name: 'file_system', arguments: { operation: 'list_dir', path: '.' } }] }, { content: 'پوشه یک فایل دارد.\nSTATUS: DONE' }]);
   const run = w.yash('run', 'چه فایل‌هایی هست؟', '--script', w.script);
   assert.equal(run.code, 0, run.err);
   assert.equal(run.out, 'پوشه یک فایل دارد.\nSTATUS: DONE\n');
-  assert.match(run.err, /> tool list_dir/);
+  assert.match(run.err, /> tool file_system/);
   assert.match(run.err, /\[done \| 2 steps\]/);
   const id = /session: (s-[0-9a-f]{8})/.exec(run.err)![1];
   const log = w.yash('log', id).out;
   assert.match(log, /^0 {2}\d{4}-\d\d-\d\d \d\d:\d\d:\d\dZ {2}system\/message/);
-  assert.match(log, /tool\/result {2}list_dir ok: script\.json yash\.config\.json/);
+  assert.match(log, /tool\/result {2}file_system ok: script\.json yash\.config\.json/);
   assert.match(w.yash('metrics', id).out, /steps \(model requests\): 2\n/);
   assert.match(w.yash('sessions').out, new RegExp(`^${id} `));
   assert.equal(JSON.parse(w.yash('log', id, '--json').out)[0].type, 'system/message');
@@ -126,7 +126,7 @@ test('cli: --session continues a session and repairs an interrupted turn first',
 });
 
 test('cli: settings come from the config file; a later --config replaces it and --max-steps wins over both', () => {
-  const w = workspace([{ tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] }, { content: 'STATUS: DONE' }]);
+  const w = workspace([{ tool_calls: [{ name: 'file_system', arguments: { operation: 'list_dir', path: '.' } }] }, { content: 'STATUS: DONE' }]);
   assert.equal(JSON.parse(w.yash('config').out).max_steps, 150);
   assert.equal(existsSync(join(w.cwd, '.yash')), false); // printing the config creates no database
 

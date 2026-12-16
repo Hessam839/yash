@@ -30,7 +30,8 @@ try {
   await cp(join(compiled, "src"), source, { recursive: true });
   await cp(nodeExe, join(payload, "node.exe"));
   await cp(nodeLicense, join(payload, "NODE-LICENSE.txt"));
-  await cp(join(root, "README.md"), join(payload, "README.md"));
+  for (const file of ["README.md", "CHANGELOG.md"]) await cp(join(root, file), join(payload, file));
+  for (const skill of ["code_mode", "review"]) await cp(join(root, "skills", skill, "SKILL.md"), join(payload, "skills", skill, "SKILL.md"));
   for (const file of ["demo.script.json"]) await cp(join(root, "examples", file), join(payload, "examples", file));
   for (const file of ["architecture.md", "dev-metrics.md", "development.md", "reference.md"]) await cp(join(root, "docs", file), join(payload, "docs", file));
   await cp(join(root, "docs", "research", "yash-findings.md"), join(payload, "docs", "research", "yash-findings.md"));

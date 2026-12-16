@@ -6,9 +6,9 @@ YASH یک هارنس تک‌عامل خط فرمان است: حلقهٔ «مدل
 
 ## نسخه‌ها
 
-نسخهٔ منتشرشده در [GitHub Releases](https://github.com/Hessam839/yash/releases) برابر **1.0.0** است. برای Windows 10 یا جدیدتر (x64)، `YASH-1.0.0-windows-x64-setup.exe` را از آنجا بگیرید. نصب‌کننده امضای دیجیتال ندارد، برای کاربر جاری نصب می‌شود و Node.js v26.7.0 را همراه دارد.
+آخرین نسخهٔ منتشرشده [YASH v1.3.0](https://github.com/Hessam839/yash/releases/tag/v1.3.0) است. برای Windows 10 یا جدیدتر (x64)، [نصب‌کننده](https://github.com/Hessam839/yash/releases/download/v1.3.0/YASH-1.3.0-windows-x64-setup.exe) و [چک‌سام SHA-256](https://github.com/Hessam839/yash/releases/download/v1.3.0/SHA256SUMS.txt) را بگیرید. نصب‌کننده امضای دیجیتال ندارد، برای کاربر جاری نصب می‌شود و Node.js v26.7.0 را همراه دارد. مسیر پیش‌فرض `%LOCALAPPDATA%\Programs\YASH` است. حذف از بخش Apps ویندوز انجام می‌شود.
 
-نسخهٔ فعلی کد منبع **1.2.0** است. برای ساخت نصب‌کنندهٔ محلی این نسخه، [راهنمای توسعه](docs/development.md) را ببینید. نسخهٔ کد منبع به معنی انتشار بستهٔ دانلودی نیست. مسیر پیش‌فرض `%LOCALAPPDATA%\Programs\YASH` است. حذف از بخش Apps ویندوز انجام می‌شود.
+نسخهٔ کد منبع در [`package.json`](package.json) ثبت شده است. تغییرات این نسخه در [CHANGELOG.md](CHANGELOG.md#130) آمده‌اند. برای ساخت نصب‌کنندهٔ محلی، [راهنمای توسعه](docs/development.md) را ببینید.
 
 برای کد منبع، [Node.js v26.7.0](https://nodejs.org/) را نصب و اجرا کنید:
 
@@ -36,7 +36,7 @@ npm link
 - **یک فرایند، بدون وابستگی npm در زمان اجرا.** توسعه با اجرای مستقیم `.ts` روی Node ≥ 24؛ بستهٔ Windows جاوااسکریپت کامپایل‌شده و SQLite داخلی Node را دارد.
 - **لاگ تنها منبع حقیقت است.** هر رویداد یک ردیف در جدول append-only است. تاریخچهٔ گفتگو، ادامهٔ نشست و متریک‌ها همه از همان جدول ساخته می‌شوند.
 - **دو پروتکل provider:** OpenAI Chat Completions و Anthropic Messages، هر دو با استریم و tool calling.
-- **هفت ابزار:** `read_file`، `list_dir`، `ask_user`، `write_file`، `edit_file`، `run_shell`، `update_memory`. `ask_user` یک سؤال چندگزینه‌ای می‌پرسد؛ `update_memory` برای هر یادداشت تأیید جداگانه می‌گیرد.
+- **ابزارهای داخلی:** `file_system` (خواندن، فهرست، جست‌وجو، نوشتن و ویرایش)، `ask_user`، `load_capabilities`، `list_capabilities`، `run_shell`، `run_node`، `update_memory`، `knowledge_memory` و `code_mode`. `list_capabilities` فقط در صورت ثبت قابلیت سفارشی در دسترس است. [جزئیات ابزارها و ثبت قابلیت‌ها](docs/reference.md#ابزارها).
 - **قابل آزمون توسط عامل دیگر:** با `--script` پاسخ‌های مدل از فایل JSON خوانده می‌شود و بقیهٔ هارنس واقعی اجرا می‌شود؛ خروجی `--json` و کد خروج قرارداد ثابت دارند.
 - **زبان رابط:** فقط انگلیسی. ترمینال‌های Windows متن فارسی را برعکس یا با جعبهٔ خالی نشان می‌دهند ([`spikes/001-tui-bidi`](spikes/001-tui-bidi/README.md)). دادهٔ فارسی (درخواست کاربر، پاسخ مدل، نام فایل) بدون تغییر ذخیره و استریم می‌شود. تاریخ‌ها ISO-8601 UTC.
 - **همهٔ تنظیم‌ها در یک فایل کانفیگ** و ثبت‌شده در لاگ هر نوبت.
@@ -150,13 +150,24 @@ yash metrics                  # متریک آخرین نشست
 yash --help
 ```
 
-بدون مدل و بدون شبکه: `yash "x" --script examples/demo.script.json --yes`.
+برای اجرای نمونه بدون مدل، کلید API یا شبکه، از ریشهٔ مخزن در PowerShell اجرا کنید:
+
+```powershell
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $work | Out-Null
+$config = Join-Path $work 'config.json'
+Set-Content -Path $config -Value '{}' -Encoding ASCII
+node src/cli.ts run "Create a hello file" --script examples/demo.script.json --config $config --cwd $work --yes
+Get-Content (Join-Path $work 'hello.txt')
+```
+
+خروجی فایل باید `hello world!` باشد. `--yes` این نمونه را بدون پرسش اجرا می‌کند؛ آن را فقط با اسکریپت مورد اعتماد و در پوشهٔ موقت اجرا کنید.
 
 `yash.config.json` در `.gitignore` است. کانفیگ ساده از `YASH_API_KEY` و کانفیگ چندارائه‌دهنده از متغیر محیطی تعیین‌شده در `api_key_env` استفاده می‌کند. جزئیات در [docs/reference.md](docs/reference.md).
 
 ## هشدار امنیتی
 
-YASH sandbox ندارد. ابزار `run_shell` فرمان را با دسترسی کامل کاربر اجرا می‌کند و گزینهٔ `--yes` یعنی اجرای هر فرمان بدون پرسش. با `--yes` فقط در یک پوشهٔ دورریختنی اجرا کنید. محدودیت‌های دیگر در [docs/architecture.md](docs/architecture.md#مرز-امنیتی) آمده است.
+YASH sandbox ندارد. ابزارهای `run_shell` و `run_node` با دسترسی کامل کاربر اجرا می‌شوند و گزینهٔ `--yes` یعنی اجرای فرمان یا کد بدون پرسش. با `--yes` فقط در یک پوشهٔ دورریختنی اجرا کنید. محدودیت‌های دیگر در [docs/architecture.md](docs/architecture.md#مرز-امنیتی) آمده است.
 
 ## مستندات
 

@@ -7,7 +7,8 @@
 
 ```bash
 npm ci               # نصب وابستگی‌های قفل‌شدهٔ توسعه
-npm test             # node --test
+npm test             # Node tests with isolated home
+npm run test:bun     # Bun tests with isolated home
 npm run typecheck    # tsc --noEmit
 ```
 
@@ -19,15 +20,16 @@ npm run typecheck    # tsc --noEmit
 npm run build:windows -- 'C:\path\to\ISCC.exe' 'C:\path\to\node-runtime'
 ```
 
-خروجی `dist/YASH-1.2.0-windows-x64-setup.exe` است؛ کانفیگ شخصی، کلید API و دادهٔ نشست‌ها جزو بسته نیستند. نسخهٔ نصب‌کننده از `package.json` گرفته می‌شود.
+خروجی `dist/YASH-<version>-windows-x64-setup.exe` است؛ `<version>` از [`package.json`](../package.json) گرفته می‌شود. راهنماهای `skills/` و `CHANGELOG.md` همراه بسته‌اند. کانفیگ شخصی، کلید API و دادهٔ نشست‌ها جزو بسته نیستند.
 
 ## Smoke tests
 
 Run `npm run smoke` from the repo root. It uses a fresh temporary workspace and
 scripted replies (no API key or network). It checks approval denial without a
-TTY, then the five workspace tools, SQLite history, and metrics. Run `npm test`
-for coverage of `ask_user` and remembered approvals, and `npm run typecheck`
-for the TypeScript check.
+TTY, then `file_system`, deferred shell execution, SQLite history, and metrics.
+Use the npm test scripts above rather than bare `node --test`: they isolate the
+home directory so global YASH memory cannot change fixtures. When running YASH
+with Bun, `run_node` still needs Node.js on `PATH`.
 
 On Windows, run `py scripts/smoke-conpty.py` to automate interactive line mode
 and full-screen chat using ConPTY. Install the optional test-only dependency with
@@ -46,12 +48,12 @@ Set-Content -Path $config -Value '{}' -Encoding ASCII
 node src/cli.ts chat --script examples/demo.script.json --config $config --cwd $work
 ```
 
-1. Type `create a hello file` and press Enter. Press `y` for both tool prompts.
-2. Verify the transcript shows two successful tool results and a `done` turn. Resize the tab and verify the layout redraws.
+1. Type `create a hello file` and press Enter. Choose `1` at both tool approval prompts.
+2. Verify the transcript shows three successful tool results and a `done` turn. Resize the tab and verify the layout redraws.
 3. Type `/exit` and verify the normal terminal returns. Run `Get-Content (Join-Path $work 'hello.txt')`; expect `hello world!`.
 4. Repeat with `run "create a hello file"` in place of `chat` and a fresh `$work` to check line mode. Approve both prompts and verify `$LASTEXITCODE` is `0`.
 
-## روش کار
+## روش تاریخی فاز ۱
 
 پیاده‌سازی از روی board طرح انجام می‌شود: [`.hermes/plans/2026-12-08_184225-yash-harness.md`](../.hermes/plans/2026-12-08_184225-yash-harness.md)، بخش ۳.
 

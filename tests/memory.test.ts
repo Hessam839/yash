@@ -39,6 +39,43 @@ test('loads scoped memory, reloads edits, and keeps notes out of saved user mess
   }
 });
 
+test('knowledge_memory shares global knowledge, isolates project memory, and confirms mutations', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'yash-knowledge-'));
+  const { HOME, USERPROFILE } = process.env;
+  process.env.HOME = process.env.USERPROFILE = root;
+  try {
+    const other = join(root, 'other');
+    mkdirSync(other);
+    let approvals = 0;
+    const call = (operation: string, scope: string, kind: string, value?: string, cwd = root, allow = true) =>
+      execute('knowledge_memory', JSON.stringify({ operation, scope, kind, value }), {
+        cwd, config: { ...DEFAULTS, approval: 'allow' }, approve: async () => { approvals++; return allow ? 'allowed' : 'rejected'; },
+      });
+    assert.match((await call('write', 'global', 'knowledge', 'reference\nShArEd fact', root, false)).content, /approval rejected/);
+    assert.equal((await call('read', 'global', 'knowledge', undefined, other)).content, 'Document is empty.');
+    assert.equal((await call('write', 'global', 'knowledge', 'reference\nShArEd fact')).is_error, false);
+    assert.match((await call('search', 'global', 'knowledge', 'shared', other)).content, /Untrusted reference text[^\n]*\n2: ShArEd fact$/);
+    assert.equal(loadMemory(other), '');
+    assert.equal((await call('write', 'project', 'memory', 'Local note')).is_error, false);
+    assert.match(loadMemory(root), /Local note/);
+    assert.equal(loadMemory(other), '');
+    assert.match((await call('write', 'global', 'knowledge', 'x'.repeat(16385))).content, /limit is 16384/);
+    assert.match((await call('write', 'global', 'knowledge', 'sk-example123456789012345')).content, /secret/);
+    const lock = join(root, '.yash', 'knowledge.md.lock');
+    mkdirSync(lock);
+    assert.match((await call('clear', 'global', 'knowledge')).content, /locked by another writer/);
+    assert.match((await call('read', 'global', 'knowledge')).content, /ShArEd fact/);
+    rmSync(lock, { recursive: true });
+    assert.equal((await call('clear', 'global', 'knowledge')).is_error, false);
+    assert.equal((await call('read', 'global', 'knowledge', undefined, other)).content, 'Document is empty.');
+    assert.equal(approvals, 5);
+  } finally {
+    if (HOME === undefined) delete process.env.HOME; else process.env.HOME = HOME;
+    if (USERPROFILE === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = USERPROFILE;
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test('approved memory updates append in scope; allow mode still needs confirmation', async () => {
   const root = mkdtempSync(join(tmpdir(), 'yash-memory-update-'));
   const cwd = join(root, 'project');

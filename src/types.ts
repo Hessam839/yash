@@ -24,7 +24,7 @@ export type Completion = {
 export type ToolSchema = {
   name: string;
   description: string;
-  parameters: { type: 'object'; properties: Record<string, { type: string; description: string; items?: { type: 'string' } }>; required: string[] };
+  parameters: { type: 'object'; properties: Record<string, { type: string; description: string; enum?: string[]; items?: { type: 'string' } }>; required: string[]; additionalProperties?: boolean };
 };
 export type ModelInfo = { id: string; context?: number; input?: number; output?: number };
 export type ContextUsage = { estimated: number; budget: number; compaction?: 'running' | 'failed' | 'trimmed' };

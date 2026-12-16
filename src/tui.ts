@@ -10,7 +10,7 @@ import { reviewApproval, runTurn, sessionCommand, type RunOpts } from './loop.ts
 import { sessionMetrics } from './metrics.ts';
 import { bodyRows, chatRows, composer, floatingBox, frame, MIN_COLS, MIN_ROWS, THEMES, WIDE_COLS, type Theme, type Line, type View } from './screen.ts';
 import { APPROVAL_OPTIONS, METRIC_LABELS, T, choicePrompt, questionLines } from './text.ts';
-import { approvalKey, type Approval, type AskUser } from './tools.ts';
+import { approvalKey, approvalLabel, needsStorageConfirmation, type Approval, type AskUser } from './tools.ts';
 import type { Attachment, ContextUsage, ModelInfo } from './types.ts';
 import { attachmentCommand, attachmentLabel } from './attachments.ts';
 
@@ -194,15 +194,15 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   const approve = async (tool: string, args: Record<string, unknown>, prompt: string): Promise<Approval> => {
     const signal = controller.signal;
     if (closed || signal.aborted) return 'rejected';
-    if (tool === 'update_memory') {
-      say({ text: T.memoryApproval(args), tone: 'ask' });
+    if (needsStorageConfirmation(tool, args)) {
+      say({ text: T.memoryApproval(tool, args), tone: 'ask' });
       return await choose(2) === 1 && !signal.aborted ? 'allowed' : 'rejected';
     }
     const key = approvalKey(tool, args);
     if (grants.has(key)) return 'allowed';
     const review = config.approval === 'smart' ? await reviewApproval(o.provider, prompt, tool, args, signal) : undefined;
     if (closed || signal.aborted) return 'rejected';
-    say({ text: T.tuiAsk(tool), tone: 'ask' });
+    say({ text: T.tuiAsk(approvalLabel(config, tool)), tone: 'ask' });
     say({ text: JSON.stringify(args, null, 2), tone: 'dim' });
     if (review) say({ text: review, tone: 'ask' });
     const choice = await choose(3, true);

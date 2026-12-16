@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { T } from './text.ts';
+import { validRegistrations, type Registration } from './registrations.ts';
 
 const APPROVAL_MODES = ['ask', 'smart', 'allow', 'disable'] as const;
 export type ApprovalMode = typeof APPROVAL_MODES[number];
@@ -33,6 +34,7 @@ export const DEFAULTS = {
   shell_timeout_ms: 300_000, // UNMEASURED
   max_attempts: 3, // UNMEASURED; provider attempts per request
   request_timeout_ms: 300_000, // UNMEASURED
+  registrations: {} as Record<string, Registration>,
   model_context_windows: {} as Record<string, number>, // total tokens by model ID, when the API omits limits
 };
 type Profile = Pick<typeof DEFAULTS, 'api' | 'provider_name' | 'model' | 'base_url'> & { api_key_env: string };
@@ -74,6 +76,11 @@ export function loadConfig(path?: string, overrides: Record<string, unknown> = {
     if (!Object.hasOwn(DEFAULTS, key)) throw new Error(T.configUnknownKey(key));
     if (key === 'approval' && !isApprovalMode(value)) throw new Error(T.configBadValue(key, APPROVAL_MODES.join(' | ')));
     if (key === 'reasoning_effort' && !REASONING_EFFORTS.some((effort) => effort === value)) throw new Error(T.configBadValue(key, 'empty string | low | medium | high'));
+    if (key === 'registrations') {
+      if (!validRegistrations(value)) throw new Error(T.configBadValue(key, 'valid ext_ function, MCP tool, or skill registrations'));
+      config[key] = value;
+      continue;
+    }
     if (key === 'model_context_windows') {
       if (!value || typeof value !== 'object' || Array.isArray(value) ||
           Object.entries(value).some(([id, n]) => !id.trim() || !Number.isSafeInteger(n) || n < 2)) {

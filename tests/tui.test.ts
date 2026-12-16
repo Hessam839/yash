@@ -20,7 +20,7 @@ const plain = (s: string) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 const VIEW: View = {
   head: 'scripted  ·  /w', summary: 'turns: 1 · tool errors: 1',
   side: [{ text: 'turns: 1', tone: 'plain' }, { text: 'tool errors: 1', tone: 'error' }],
-  chat: [{ text: 'you> hello', tone: 'plain' }, { text: '> tool list_dir {"path":"."}', tone: 'tool' }, { text: 'a'.repeat(300), tone: 'plain' }],
+  chat: [{ text: 'you> hello', tone: 'plain' }, { text: '> tool file_system {"path":"."}', tone: 'tool' }, { text: 'a'.repeat(300), tone: 'plain' }],
   input: 'you> ', hint: 'Enter send',
 };
 
@@ -196,7 +196,7 @@ test('tui: edit a draft before submitting', async () => {
 });
 
 test('tui: loaded and live transcripts group turns, streamed replies and tools', async () => {
-  const s = session([{ content: 'one\nSTATUS: DONE' }, { tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] },
+  const s = session([{ content: 'one\nSTATUS: DONE' }, { tool_calls: [{ name: 'file_system', arguments: { operation: 'list_dir', path: '.' } }] },
     { content: 'two\nSTATUS: DONE' }]);
   const t = terminal(100, 40);
   const done = runTui(t.input, t.output, s.opts);
@@ -205,7 +205,7 @@ test('tui: loaded and live transcripts group turns, streamed replies and tools',
   await until(() => last().includes('assistant> one'), 'first reply');
   t.keys('second\r');
   await until(() => last().includes('[done | 2 steps]'), 'second turn');
-  const group = /you> first.*assistant> one.*────────────────────────.*you> second.*> tool list_dir.*assistant> two/s;
+  const group = /you> first.*assistant> one.*────────────────────────.*you> second.*> tool file_system.*assistant> two/s;
   assert.match(last(), group);
   assert.equal(last().match(/assistant>/g)?.length, 2);
   assert.equal(last().match(/─{24}(?!─)/g)?.length, 4); // header (split at sidebar), turn, and composer
@@ -219,7 +219,7 @@ test('tui: loaded and live transcripts group turns, streamed replies and tools',
 });
 
 test('tui: a turn streams into the chat, the side panel counts it, and the terminal is restored on /exit', async () => {
-  const s = session([{ tool_calls: [{ name: 'list_dir', arguments: { path: '.' } }] }, { content: 'Two files.\nSTATUS: DONE', usage: { prompt_tokens: 50, completion_tokens: 7 } }]);
+  const s = session([{ tool_calls: [{ name: 'file_system', arguments: { operation: 'list_dir', path: '.' } }] }, { content: 'Two files.\nSTATUS: DONE', usage: { prompt_tokens: 50, completion_tokens: 7 } }]);
   const t = terminal();
   const done = runTui(t.input, t.output, { ...s.opts, config: { ...s.opts.config, provider_name: 'Example Gateway' } });
   assert.match(t.output.data, /\x1b\[\?1049h/); // alternate screen
@@ -229,7 +229,7 @@ test('tui: a turn streams into the chat, the side panel counts it, and the termi
   assert.match(plain(t.output.data), /Context: no estimate/);
   assert.match(plain(t.output.data), /model requests: 2 /);
   const screen = plain(t.output.data);
-  for (const part of ['Example Gateway  ·  scripted  ·  Effort: default', 'you> list files', '> tool list_dir', 'ok (', 'Two files.', 'STATUS: DONE', 'tool calls: 1', '\x1b[?2026h'].map(plain))
+  for (const part of ['Example Gateway  ·  scripted  ·  Effort: default', 'you> list files', '> tool file_system', 'ok (', 'Two files.', 'STATUS: DONE', 'tool calls: 1', '\x1b[?2026h'].map(plain))
     assert.ok(screen.includes(part) || t.output.data.includes(part), part);
   t.keys('/exit\r');
   await done;
@@ -239,12 +239,12 @@ test('tui: a turn streams into the chat, the side panel counts it, and the termi
 });
 
 test('tui: approval accepts direct y/n answers, not unrelated keys or draft text', async () => {
-  const write = (name: string): ScriptStep => ({ tool_calls: [{ name: 'write_file', arguments: { path: name, content: 'x' } }] });
+  const write = (name: string): ScriptStep => ({ tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: name, content: 'x' } }] });
   const s = session([write('no.txt'), { content: 'STATUS: BLOCKED refused' }, write('yes.txt'), { content: 'STATUS: DONE' }]);
   const t = terminal();
   const done = runTui(t.input, t.output, s.opts);
   t.keys('first\r');
-  await until(() => plain(t.output.data).includes('? allow write_file'), 'approval question');
+  await until(() => plain(t.output.data).includes('? allow file_system'), 'approval question');
   await until(() => plain(t.output.data).includes('(1/2/3)'), 'approval prompt');
   assert.doesNotMatch(plain(t.output.data), /Ctrl\+R/);
   t.keys('q');
@@ -266,7 +266,7 @@ test('tui: approval accepts direct y/n answers, not unrelated keys or draft text
 });
 
 test('tui: numbered agent question and exact-call remembered approval', async () => {
-  const write = (content: string) => ({ tool_calls: [{ name: 'write_file', arguments: { path: 'choice.txt', content } }] });
+  const write = (content: string) => ({ tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: 'choice.txt', content } }] });
   const s = session([
     { tool_calls: [{ name: 'ask_user', arguments: { question: 'Which test suite?', options: ['Unit', 'Integration'] } }] },
     write('selected'), { content: 'STATUS: DONE' },
@@ -305,7 +305,7 @@ test('tui: numbered agent question and exact-call remembered approval', async ()
 });
 
 test('tui: queued prompts run automatically in FIFO order after approval settles', async () => {
-  const s = session([{ tool_calls: [{ name: 'write_file', arguments: { path: 'no.txt', content: 'x' } }] },
+  const s = session([{ tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: 'no.txt', content: 'x' } }] },
     ...Array.from({ length: 5 }, () => ({ content: 'STATUS: DONE' }))]);
   const t = terminal();
   const complete = s.opts.provider.complete.bind(s.opts.provider);
@@ -342,7 +342,7 @@ test('tui: queued prompts run automatically in FIFO order after approval settles
 });
 
 test('tui: smart recommendations never execute tools or override user approval', async () => {
-  const write = (path: string) => ({ name: 'write_file', arguments: { path, content: 'x' } });
+  const write = (path: string) => ({ name: 'file_system', arguments: { operation: 'write_file', path, content: 'x' } });
   const s = session([{ tool_calls: [write('no.txt'), write('yes.txt'), write('maybe.txt')] },
     { content: 'APPROVE: matches request' }, { content: 'DENY: could overwrite' },
     { tool_calls: [write('reviewer.txt')] }, { content: 'STATUS: DONE' }]);
@@ -370,8 +370,34 @@ test('tui: smart recommendations never execute tools or override user approval',
   }
 });
 
+test('tui: extension approval shows the MCP destination before any request', async () => {
+  const s = session([
+    { tool_calls: [{ name: 'load_capabilities', arguments: { capabilities: ['ext_lookup'] } }] },
+    { tool_calls: [{ name: 'ext_lookup', arguments: {} }] },
+    { content: 'STATUS: DONE' },
+  ]);
+  const url = 'http://127.0.0.1:8080/mcp';
+  s.opts.config = { ...DEFAULTS, approval: 'allow', registrations: {
+    ext_lookup: { kind: 'mcp', url, tool: 'lookup', args: [], description: 'Look up a term' },
+  } };
+  const t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  try {
+    t.keys('lookup\r');
+    await until(() => plain(t.output.data).includes(`ext_lookup (MCP lookup at "${url}")`), 'MCP approval destination');
+    t.keys('n');
+    await until(() => plain(t.output.data).includes('[done | 3 steps]'), 'turn end');
+    assert.equal(s.store.events(s.opts.sessionId).find(e => e.type === 'tool/result' && e.payload.name === 'ext_lookup')?.payload.meta.approval, 'rejected');
+  } finally {
+    await until(() => { t.keys('\x03'); return t.input.listenerCount('data') === 0; }, 'terminal closed');
+    await done;
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true });
+  }
+});
+
 test('tui: /approve changes the policy for subsequent turns without reaching the model', async () => {
-  const write = (path: string): ScriptStep => ({ tool_calls: [{ name: 'write_file', arguments: { path, content: 'x' } }] });
+  const write = (path: string): ScriptStep => ({ tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path, content: 'x' } }] });
   const s = session([write('deny.txt'), { content: 'STATUS: DONE' }, write('allow.txt'), { content: 'STATUS: DONE' }]);
   const t = terminal();
   const done = runTui(t.input, t.output, s.opts);
@@ -395,7 +421,10 @@ test('tui: /approve changes the policy for subsequent turns without reaching the
 });
 
 test('tui: Ctrl+C cancels a waiting turn and refuses its tool; Ctrl+C when idle quits', async () => {
-  const s = session([{ tool_calls: [{ name: 'run_shell', arguments: { command: 'echo hi' } }] }]);
+  const s = session([
+    { tool_calls: [{ name: 'load_capabilities', arguments: { capabilities: ['run_shell'] } }] },
+    { tool_calls: [{ name: 'run_shell', arguments: { command: 'echo hi' } }] },
+  ]);
   const t = terminal();
   const done = runTui(t.input, t.output, s.opts);
   t.keys('go\rlater\x07');
@@ -404,7 +433,7 @@ test('tui: Ctrl+C cancels a waiting turn and refuses its tool; Ctrl+C when idle 
   await until(() => plain(t.output.data).includes('[cancelled'), 'cancelled turn');
   const events = s.store.events(s.opts.sessionId);
   assert.equal(events.findLast((e) => e.type === 'turn/end')!.payload.reason, 'cancelled');
-  assert.equal(events.find((e) => e.type === 'tool/result')!.payload.meta.approval, 'rejected');
+  assert.equal(events.findLast((e) => e.type === 'tool/result')!.payload.meta.approval, 'rejected');
   assert.deepEqual(events.filter((e) => e.type === 'user/message').map((e) => e.payload.content), ['go']);
   assert.match(plain(t.output.data), /1 queued \(Ctrl\+Y load next\)/);
   t.keys('\x03');
@@ -447,7 +476,7 @@ test('tui: arrows recall prompts while PgUp/PgDn review chat without changing th
 
 test('tui: while scrolled up, new output does not move the view, and scroll keys never answer an approval', async () => {
   const s = session([{ content: Array.from({ length: 60 }, (_, i) => `a${i}`).join('\n') + '\nSTATUS: DONE' },
-    { tool_calls: [{ name: 'write_file', arguments: { path: 'x.txt', content: 'x' } }] }, { content: 'second\nSTATUS: DONE' }]);
+    { tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: 'x.txt', content: 'x' } }] }, { content: 'second\nSTATUS: DONE' }]);
   const t = terminal(100, 31);
   const done = runTui(t.input, t.output, s.opts);
   const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
@@ -456,14 +485,15 @@ test('tui: while scrolled up, new output does not move the view, and scroll keys
   t.keys('go\r');
   await until(() => last().includes('(1/2/3)'), 'approval waits');
   t.keys('\x1b[5~');
-  await until(() => /  a19 /.test(last()) && /  a44 /.test(last()), 'scrolled into the first reply');
+  const visibleReply = () => last().match(/  a\d+ /g) ?? [];
+  await until(() => visibleReply().length === 26, 'scrolled into the first reply');
+  const scrolled = visibleReply();
   assert.equal(existsSync(join(s.cwd, 'x.txt')), false);
   assert.ok(last().includes('(1/2/3)')); // PgUp was a scroll, not a "no"
   t.keys('y');
   await until(() => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/end').length === 2, 'second turn');
   await until(() => !last().includes('(1/2/3)'), 'repaint after the turn');
-  assert.match(last(), /  a19 /);
-  assert.match(last(), /  a44 /);
+  assert.deepEqual(visibleReply(), scrolled);
   assert.doesNotMatch(last(), /  assistant> second /);
   t.keys('\x1b[F');
   await until(() => /  assistant> second /.test(last()), 'End shows the new reply');
@@ -574,7 +604,7 @@ test('tui: Tab inserts highlighted commands; Enter runs them and parameter comma
 test('tui: Tab is ignored while approval is pending and on a too-small terminal', async (ctx) => {
   ctx.mock.method(process, 'exit', () => undefined);
   const s = session([
-    { tool_calls: [{ name: 'write_file', arguments: { path: 'guard.txt', content: 'x' } }] },
+    { tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: 'guard.txt', content: 'x' } }] },
     { content: 'STATUS: BLOCKED refused' },
   ]);
   const t = terminal();
