@@ -210,7 +210,7 @@ events(session_id TEXT, seq INTEGER, ts TEXT, type TEXT, payload TEXT,
 |---|---|
 | `system/message` | `content` |
 | `user/message` | `content`؛ `synthetic: true` برای تذکر خود هارنس |
-| `turn/start` | `config` (کانفیگ مؤثر همان نوبت) |
+| `turn/start` | `config` (کانفیگ مؤثر همان نوبت)، `mode` (`Build`، `Plan`، `Research` یا `Conversation`) |
 | `request/header` | `step`، `model`، `api`، `tools`، `message_count`، `request_chars` |
 | `assistant/message` | `content`، `tool_calls`، `finish_reason`، `usage`، `attempts`، `ttft_ms`، `duration_ms`، `native` |
 | `assistant/attempt` | همان فیلدها؛ پاسخ دورریخته که هرگز وارد تاریخچه نمی‌شود |

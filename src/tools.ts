@@ -362,8 +362,8 @@ const FILE_FUNCTIONS: Tool[] = [
 ];
 
 // ponytail: flat schema across providers; use operation-specific schemas once all providers support them.
-export function fileSystemSchema(edit: boolean): ToolSchema {
-  const functions = FILE_FUNCTIONS.filter(({ name }) => edit || name !== 'edit_file');
+export function fileSystemSchema(edit: boolean, readOnly = false): ToolSchema {
+  const functions = FILE_FUNCTIONS.filter(({ name }) => ((edit && !readOnly) || name !== 'edit_file') && (!readOnly || name !== 'write_file'));
   return {
     name: 'file_system', description: 'Send only fields for the selected operation. ' + functions.map(({ name, description }) => `${name}: ${description}`).join(' '),
     parameters: { type: 'object', additionalProperties: false, required: ['operation', 'path'], properties: {

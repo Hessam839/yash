@@ -9,7 +9,7 @@ import type { EventType } from './db.ts';
 import { reviewApproval, runTurn, sessionCommand, type RunOpts } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
 import { bodyRows, chatRows, composer, floatingBox, frame, MIN_COLS, MIN_ROWS, THEMES, WIDE_COLS, type Theme, type Line, type View } from './screen.ts';
-import { APPROVAL_OPTIONS, METRIC_LABELS, T, choicePrompt, questionLines } from './text.ts';
+import { APPROVAL_OPTIONS, METRIC_LABELS, MODES, T, choicePrompt, questionLines, type Mode } from './text.ts';
 import { approvalKey, approvalLabel, needsStorageConfirmation, type Approval, type AskUser } from './tools.ts';
 import type { Attachment, ContextUsage, ModelInfo } from './types.ts';
 import { attachmentCommand, attachmentLabel } from './attachments.ts';
@@ -40,6 +40,7 @@ const ESCAPE = /^\x1b(?:\[[0-?]*[ -/]*[@-~]|O.)?/; // one CSI or SS3 sequence, o
 const ENHANCED_KEYS: Record<string, string> = {
   '\x1b[27u': '\x1b', '\x1b[13u': '\r', '\x1b[57414u': '\r',
   '\x1b[99;5u': '\x03', '\x1b[100;5u': '\x04', '\x1b[121;5u': '\x19',
+  '\x1b[109;5u': '\x1d', '\x1b[93;5u': '\x1d', '\x1b[27;5;109~': '\x1d', // Ctrl+M (enhanced) or Ctrl+] (legacy)
   '\x1b[103;5u': '\x07', '\x1b[13;5u': '\x07', '\x1b[57414;5u': '\x07', '\x1b[27;5;13~': '\x07',
   '\n': '\x07', // Legacy Ctrl+Enter (including Windows Terminal) sends LF; Enter sends CR.
 };
@@ -49,7 +50,9 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   let text = '';
   let caret = 0; // UTF-16 offset at a code-point boundary
   const prompts: string[] = [];
-  type Queued = { prompt: string; attachment?: Attachment };
+  type Queued = { prompt: string; attachment?: Attachment; mode: Mode };
+  let mode = o.mode ?? 'Build';
+  let turnMode: Mode | undefined;
   const queues = new Map<string, Queued[]>();
   let queue: Queued[] = [];
   let attached: Attachment | undefined;
@@ -158,7 +161,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     const head = [provider, o.provider.model, `Effort: ${effort}`, ...(busy && step ? [T.tuiStep(step, config.max_steps)] : []), o.cwd].join(divider);
     const view: View = { head,
       side: side(context), summary: `${context.text}  ·  ${config.approval}`, chat, top,
-      hint: pending ? pending.approval ? APPROVAL_OPTIONS[1] : '' : (attached ? attachmentLabel(attached) + ' | ' : '') + (queue.length ? T.tuiQueued(queue.length, !busy) : '') + (below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint),
+      hint: T.tuiMode(turnMode ?? mode) + (pending ? pending.approval ? APPROVAL_OPTIONS[1] : '' : (attached ? attachmentLabel(attached) + ' | ' : '') + (queue.length ? T.tuiQueued(queue.length, !busy) : '') + (below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint)),
       status: pending?.approval ? APPROVAL_OPTIONS[0] : contextUsage?.compaction === 'running' ? T.contextCompacting
         : contextUsage?.compaction === 'failed' ? T.contextCompactionFailed
         : contextUsage?.compaction === 'trimmed' ? T.contextTrimmed : busy ? T.tuiBusy : undefined,
@@ -323,13 +326,14 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     for (const { type, payload } of o.store.conversation(sessionId)) entry(type, payload);
   };
 
-  const turn = async ({ prompt, attachment }: Queued) => {
+  const turn = async ({ prompt, attachment, mode }: Queued) => {
     busy = true;
+    turnMode = mode;
     step = 0;
     controller = new AbortController();
     try {
       await runTurn({
-        ...o, sessionId, config, askUser, approve: (tool, args) => approve(tool, args, prompt), signal: controller.signal,
+        ...o, sessionId, config, mode, askUser, approve: (tool, args) => approve(tool, args, prompt), signal: controller.signal,
         onContextUsage: (usage) => { contextUsage = usage; draw(); },
         onDelta: (t) => { if (!current) chat.push((current = { text: T.assistantEntry, tone: 'plain' })); current.text += t; draw(); },
         onEvent: (type, payload) => {
@@ -341,6 +345,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       say({ text: 'error: ' + (e instanceof Error ? e.message : String(e)), tone: 'error' });
     }
     busy = false;
+    turnMode = undefined;
     applyStartupModel();
     draw();
     if (!controller.signal.aborted) pickUpQueued();
@@ -398,10 +403,14 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           continue;
         }
         if (picker) { pickerKey(c); continue; }
+        if (c === '\x1d') {
+          if (!busy) mode = MODES[(MODES.indexOf(mode) + 1) % MODES.length];
+          continue;
+        }
         if (c === '\x07') { // Ctrl+Enter (or Ctrl+G on legacy terminals)
           const prompt = text.trim();
           if (!pending && prompt && (!prompt.startsWith('/') || prompt.startsWith('//'))) {
-            queue.push({ prompt: prompt.startsWith('//') ? prompt.slice(1) : prompt, attachment: attached });
+            queue.push({ prompt: prompt.startsWith('//') ? prompt.slice(1) : prompt, attachment: attached, mode });
             attached = undefined;
             queues.set(sessionId, queue);
             text = '';
@@ -413,7 +422,9 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
         }
         if (c === '\x19') { // Ctrl+Y: move next prompt into empty composer for explicit Enter
           if (!busy && !pending && !text && !attached && queue.length) {
-            const { prompt, attachment } = queue.shift()!;
+            const next = queue.shift()!;
+            const { prompt, attachment } = next;
+            mode = next.mode;
             attached = attachment;
             text = prompt.startsWith('/') ? '/' + prompt : prompt;
             caret = text.length;
@@ -483,7 +494,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           } else {
             const attachment = attached;
             attached = undefined;
-            void turn({ prompt: escaped ? line.slice(1) : line, attachment });
+            void turn({ prompt: escaped ? line.slice(1) : line, attachment, mode });
           }
         } else if (c === '\x7f' || c === '\b') {
           const start = left();

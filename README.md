@@ -75,6 +75,17 @@ npm link
 
 `provider_name` is an optional TUI label. When blank or omitted, the header shows the API protocol name.
 
+### Full-screen chat modes
+
+Modes are available on the release branch but not in the published v1.3.0 installer. Press **Ctrl+M** while idle to cycle **Build**, **Plan**, **Research**, and **Conversation**. The bottom line shows the current mode. If Ctrl+M acts like Enter in your terminal, press **Ctrl+]** instead.
+
+- **Build** (default): develop the project with normal tool approvals.
+- **Plan**: inspect workspace files and return a plan without editing files.
+- **Research**: investigate workspace material and report findings without writing code. No built-in web browsing.
+- **Conversation**: talk without model tools.
+
+Plan and Research can read, list, and search workspace files and ask numbered questions. They cannot run shell commands, execute code, or call extensions. A queued prompt keeps the mode selected when it was queued. One-shot tasks and line-mode chat keep Build behavior.
+
 In full-screen chat, press **Ctrl+Enter** to queue the draft. Use **Ctrl+G** if your terminal cannot distinguish Ctrl+Enter from Enter. Queued prompts start automatically in first-in, first-out order, one turn at a time. If chat is idle, the first prompt starts immediately. Tool approvals still apply, and unqueued drafts stay in the composer. **Ctrl+C** cancels the current turn and pauses pickup. Press **Ctrl+Y** with an empty composer to load the next queued prompt, then **Enter** to resume. Each session's queue lasts until exit.
 
 **Attachments:** In interactive chat, enter `/attach "G:\yash-tui-problem.JPG"`, then

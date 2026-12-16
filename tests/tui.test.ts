@@ -111,6 +111,49 @@ async function bounded<T>(promise: Promise<T>, what: string, ms = 2_500): Promis
   }
 }
 
+test('tui: mode keys preserve Enter and restricted turns cannot invoke hidden tools', async () => {
+  const file = (operation: string) => ({ name: 'file_system', arguments: { operation, path: 'example.txt', ...(operation === 'write_file' && { content: 'changed' }) } });
+  const s = session([
+    { tool_calls: [file('read_file'), file('write_file'), { name: 'load_capabilities', arguments: { capabilities: ['run_shell'] } }] },
+    { content: 'STATUS: DONE' },
+    { tool_calls: [{ name: 'run_shell', arguments: { command: 'echo changed>example.txt' } }] },
+    { content: 'STATUS: DONE' },
+    { tool_calls: [file('read_file')] },
+    { content: 'STATUS: DONE' },
+    { content: 'STATUS: DONE' },
+  ]);
+  const t = terminal();
+  const done = runTui(t.input, t.output, { ...s.opts, config: { ...DEFAULTS, approval: 'allow' } });
+  const events = () => s.store.events(s.opts.sessionId);
+  const show = async (mode: string) => until(() => {
+    const frame = t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'));
+    return plain(frame).includes(`Mode: ${mode} |`);
+  }, `${mode} footer`);
+  try {
+    writeFileSync(join(s.cwd, 'example.txt'), 'original');
+    await show('Build');
+    for (const [i, [key, mode]] of [['\x1b[109;5u', 'Plan'], ['\x1d', 'Research'], ['\x1b[109;5u', 'Conversation'], ['\x1d', 'Build']].entries()) {
+      t.keys(key);
+      await show(mode);
+      t.keys('test mode\r');
+      await until(() => events().filter(e => e.type === 'turn/end').length === i + 1, `${mode} turn`);
+    }
+    assert.deepEqual(events().filter(e => e.type === 'turn/start').map(e => e.payload.mode), ['Plan', 'Research', 'Conversation', 'Build']);
+    assert.deepEqual(events().filter(e => e.type === 'request/header' && e.payload.step === 1).map(e => e.payload.tools), [
+      ['file_system', 'ask_user'], ['file_system', 'ask_user'], [], ['load_capabilities', 'ask_user', 'file_system'],
+    ]);
+    assert.deepEqual(events().filter(e => e.type === 'tool/result').map(e => !!e.payload.is_error), [false, true, true, true, true]);
+    assert.equal(readFileSync(join(s.cwd, 'example.txt'), 'utf8'), 'original');
+    assert.match(s.opts.provider.requests[2][0].content, /Mode: Research\./);
+    assert.doesNotMatch(s.opts.provider.requests[2][0].content, /Mode: Plan\./);
+  } finally {
+    t.keys('/exit\r');
+    await bounded(done, 'exit after mode test');
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true });
+  }
+});
+
 test('tui: attaches image and text drafts, persists sent files, and encodes both APIs', async () => {
   const s = session(Array.from({ length: 4 }, () => ({ content: 'STATUS: DONE' })));
   const t = terminal();

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add Build, Plan, Research, and Conversation modes to full-screen chat. Show the active mode in the footer and cycle with Ctrl+M (Ctrl+] on legacy terminals). Plan and Research use read-only workspace tools; Conversation uses none.
+
 ## 1.3.0
 
 - Add `code_mode` and its skill guide for bounded JSON batches with per-step approvals and compact output.

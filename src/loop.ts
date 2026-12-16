@@ -4,7 +4,7 @@ import type { Config } from './config.ts';
 import { redact, type EventRow, type EventType, type Store } from './db.ts';
 import { persistAttachment } from './attachments.ts';
 import { loadMemory } from './memory.ts';
-import { SYSTEM_PROMPT, T, visible } from './text.ts';
+import { MODE_PROMPTS, SYSTEM_PROMPT, T, visible, type Mode } from './text.ts';
 import { DEFERRED_TOOLS, SHELL, TOOL_SCHEMAS, execute, fileOperationName, fileSystemSchema, registeredTools, type ToolResult, type Approval, type AskUser, type CliInventory } from './tools.ts';
 import type { Attachment, Completion, ContextUsage, Message, Provider, ToolCall } from './types.ts';
 
@@ -22,6 +22,7 @@ export type RunOpts = {
   approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>;
   askUser?: AskUser;
   config: Config;
+  mode?: Mode;
   runtimePaths?: { configPath?: string; dbPath: string };
   cliTools?: CliInventory;
   signal?: AbortSignal;
@@ -136,6 +137,9 @@ export function finalStatus(text: string): { reason: string; detail: string } {
 export async function runTurn(o: RunOpts, input: string, attachment?: Attachment): Promise<TurnResult> {
   const { store, provider, sessionId: sid } = o;
   const { max_steps: maxSteps, repeat_limit: repeatLimit } = o.config;
+  const mode = o.mode ?? 'Build';
+  const readOnly = mode === 'Plan' || mode === 'Research';
+  const modeAllows = (call: ToolCall) => mode === 'Build' || (readOnly && (call.name === 'ask_user' || isRead(call)));
   const t0 = Date.now();
   let steps = 0;
   let text = '';
@@ -145,7 +149,7 @@ export async function runTurn(o: RunOpts, input: string, attachment?: Attachment
     return { reason, detail, steps, text };
   };
 
-  emit('turn/start', { config: o.config }); // every turn records the settings it ran with
+  emit('turn/start', { config: o.config, mode }); // every turn records the settings it ran with
   let stored: Record<string, unknown> | undefined;
   try { stored = attachment && persistAttachment(join(o.cwd, '.yash', 'attachments'), attachment); }
   catch (e) { return end('attachment_error', visible(e instanceof Error ? e.message : String(e)).slice(0, 500)); }
@@ -153,6 +157,8 @@ export async function runTurn(o: RunOpts, input: string, attachment?: Attachment
   let messages = history(store.conversation(sid));
   let currentTurnStart = messages.length - 1;
   if (attachment) messages[currentTurnStart] = { role: 'user', content: input, attachment };
+  const systemMessage = messages.find((message) => message.role === 'system');
+  if (systemMessage && o.mode) systemMessage.content += `\n\nMode: ${mode}. ${MODE_PROMPTS[mode]}`;
   if (o.runtimePaths || o.cliTools) {
     const runtimeContext = {
       current_model: provider.model,
@@ -161,10 +167,9 @@ export async function runTurn(o: RunOpts, input: string, attachment?: Attachment
       paths: o.runtimePaths,
       ...(o.cliTools ? { os: process.platform, shell: SHELL, ...o.cliTools } : {}),
     };
-    const systemMessage = messages.find((message) => message.role === 'system');
     if (systemMessage) {
-      if (o.cliTools) systemMessage.content += '\nCLI inventory below is a startup snapshot, not proof of authentication or permission. Use relevant CLIs through run_shell with normal approval. Never retrieve or print credentials or vault secrets.';
-      if (o.cliTools?.git_bash) systemMessage.content += '\nOn Windows, run Git for Windows Unix tools through the quoted git_bash path below. Use --noprofile --norc -c and /usr/bin/<tool> to avoid Windows command name collisions (example: "/usr/bin/find . -name package.json"). run_shell still starts in cmd.exe.';
+      if (o.cliTools && mode === 'Build') systemMessage.content += '\nCLI inventory below is a startup snapshot, not proof of authentication or permission. Use relevant CLIs through run_shell with normal approval. Never retrieve or print credentials or vault secrets.';
+      if (o.cliTools?.git_bash && mode === 'Build') systemMessage.content += '\nOn Windows, run Git for Windows Unix tools through the quoted git_bash path below. Use --noprofile --norc -c and /usr/bin/<tool> to avoid Windows command name collisions (example: "/usr/bin/find . -name package.json"). run_shell still starts in cmd.exe.';
       systemMessage.content += `\n\nRuntime self-help metadata (JSON; paths are effective runtime paths, not secrets):\n${JSON.stringify(runtimeContext)}`;
     }
   }
@@ -180,7 +185,9 @@ export async function runTurn(o: RunOpts, input: string, attachment?: Attachment
   // ponytail: turn-local disclosure only; never restore tool availability from transcript data.
   const loaded = new Set<string>();
   const registered = registeredTools(o.config);
-  const schemas = [...TOOL_SCHEMAS, ...[...registered.values()].map(({ name, description, parameters }) => ({ name, description, parameters }))];
+  const schemas = mode === 'Build'
+    ? [...TOOL_SCHEMAS, ...[...registered.values()].map(({ name, description, parameters }) => ({ name, description, parameters }))]
+    : readOnly ? [fileSystemSchema(false, true), TOOL_SCHEMAS.find(({ name }) => name === 'ask_user')!] : [];
   let lastSignature = '';
   let repeats = 0;
 
@@ -234,6 +241,8 @@ export async function runTurn(o: RunOpts, input: string, attachment?: Attachment
         result = { content: 'cancelled: this tool was not executed.', is_error: true, meta: { cancelled: true } };
       } else if (repeats >= repeatLimit * 2) {
         result = { content: 'repeat limit reached: this tool was not executed.', is_error: true, meta: { skipped: true } };
+      } else if (!modeAllows(call)) {
+        result = { content: `Tool call blocked in ${mode} mode.`, is_error: true, meta: { skipped: true } };
       } else if ((DEFERRED_TOOLS.has(call.name) || registered.has(call.name) || call.name === 'list_capabilities') && !toolNames.includes(call.name)) {
         result = { content: call.name === 'list_capabilities' ? 'No extensions registered.' : `${call.name} was not exposed for this request. Use load_capabilities, then call it in a later reply.`, is_error: true, meta: { skipped: true } };
       } else {

@@ -8,6 +8,15 @@ export const visible = (s: string) =>
 // Storage is ISO-8601 UTC; display drops the milliseconds and keeps UTC so logs from different machines line up.
 export const showDate = (iso: string) => iso.slice(0, 19).replace('T', ' ') + 'Z';
 
+export const MODES = ['Build', 'Plan', 'Research', 'Conversation'] as const;
+export type Mode = typeof MODES[number];
+export const MODE_PROMPTS: Record<Mode, string> = {
+  Build: 'Develop the project as requested. Use tools and verify changes; normal approval rules apply.',
+  Plan: 'Inspect the workspace and propose a plan in chat. Do not write code or change files.',
+  Research: 'Investigate the question using available read-only workspace tools. Report findings, evidence, and unknowns. Do not write code or change files.',
+  Conversation: 'Talk with the user. Answer naturally without tools or changing the workspace.',
+};
+
 export const SYSTEM_PROMPT = `You are YASH, a single-agent coding assistant on the command line.
 - Keep identifiers, paths and commands exactly as they are.
 - Use the tools for every read, write and command. Paths are relative to the working directory.
@@ -102,7 +111,8 @@ options: --yes  --json  --session id  --cwd dir  --config file  --db path  --scr
   contextCompactionFailed: 'Context compaction failed.',
   contextTrimmed: 'Context trimmed for this request.',
   contextGauge: (bar: string, percent: string) => `Context [${bar}] ${percent}`,
-  tuiHint: 'Ctrl+Enter/Ctrl+G queue | ↑/↓ prompts | PgUp/PgDn chat | /commands',
+  tuiMode: (mode: Mode) => `Mode: ${mode} | `,
+  tuiHint: 'Ctrl+Enter/Ctrl+G queue | ↑/↓ prompts | PgUp/PgDn chat | /commands | Ctrl+M/Ctrl+] mode',
   tuiBusyHint: 'Ctrl+Enter/Ctrl+G queue | Ctrl+C cancel | PgUp/PgDn chat',
   tuiQueued: (count: number, idle: boolean) => `${count} queued${idle ? ' (Ctrl+Y load next)' : ''} | `,
   tuiQueueCommands: 'Only prompts can be queued. Use Enter for commands.',
