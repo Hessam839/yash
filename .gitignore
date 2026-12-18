@@ -5,3 +5,5 @@ node_modules/
 /yash.config.json
 /yash.config.json.back
 .env
+# Autopilot working plan; rewritten with task status during runs
+/PLAN.json
