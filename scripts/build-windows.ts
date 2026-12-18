@@ -35,6 +35,9 @@ try {
   for (const file of ["demo.script.json"]) await cp(join(root, "examples", file), join(payload, "examples", file));
   for (const file of ["architecture.md", "dev-metrics.md", "development.md", "reference.md"]) await cp(join(root, "docs", file), join(payload, "docs", file));
   await cp(join(root, "docs", "research", "yash-findings.md"), join(payload, "docs", "research", "yash-findings.md"));
+  // Full starter config from DEFAULTS, so every key is visible and stays in sync; the installer never overwrites an existing one.
+  const { DEFAULTS } = await import("../src/config.ts");
+  await writeFile(join(payload, "yash.config.json"), JSON.stringify(DEFAULTS, null, 2) + String.fromCharCode(10), "utf8");
   await writeFile(join(payload, "package.json"), JSON.stringify({ type: "module", version: pkg.version }, null, 2) + String.fromCharCode(10), "utf8");
   await writeFile(join(payload, "yash.cmd"), '@"%~dp0node.exe" "%~dp0src\\cli.js" %*\r\n', "utf8");
   const outDir = join(root, "dist");

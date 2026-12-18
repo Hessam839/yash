@@ -26,7 +26,9 @@ Uninstallable=yes
 ChangesEnvironment=yes
 
 [Files]
-Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "\yash.config.json"; Flags: ignoreversion recursesubdirs createallsubdirs
+; User-edited after install: never overwritten on upgrade, kept on uninstall.
+Source: "{#PayloadDir}\yash.config.json"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
 
 [Code]
 const
@@ -126,31 +128,20 @@ begin
   RegDeleteKeyIfEmpty(HKCU, PathOwnerKey);
 end;
 
-procedure CurStepChanged(CurStep: TSetupStep);
 var
-  ConfigPath: string;
-  ConfigContent: string;
+  ConfigExisted: Boolean;
+
+procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then
+    ConfigExisted := FileExists(ExpandConstant('{app}\yash.config.json'));
   if CurStep = ssPostInstall then
   begin
-    ConfigPath := ExpandConstant('{app}\yash.config.json');
-    if not FileExists(ConfigPath) then
-    begin
-      ConfigContent := '{' + #13#10 +
-        '  "api": "openai",' + #13#10 +
-        '  "provider_name": "",' + #13#10 +
-        '  "base_url": "",' + #13#10 +
-        '  "model": "",' + #13#10 +
-        '  "approval": "ask"' + #13#10 +
-        '}' + #13#10;
-      if not SaveStringToFile(ConfigPath, ConfigContent, False) then
-        RaiseException('Failed to create starter configuration: ' + ConfigPath);
-      if not WizardSilent then
-        MsgBox('Starter configuration created. Edit yash.config.json next to yash.cmd. ' +
-          'Fill in base_url and model using your provider documentation. ' +
-          'Set the API key as YASH_API_KEY, not in this file.',
-          mbInformation, MB_OK);
-    end;
+    if not ConfigExisted and not WizardSilent then
+      MsgBox('Starter configuration created with every setting at its default. Edit yash.config.json next to yash.cmd. ' +
+        'Fill in base_url and model using your provider documentation. ' +
+        'Store the API key with "yash keys set YASH_API_KEY" or the YASH_API_KEY environment variable, not in this file.',
+        mbInformation, MB_OK);
     AddUserPath;
   end;
 end;

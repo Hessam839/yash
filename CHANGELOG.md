@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
 
+- Windows installer ships a full `yash.config.json` with every setting at its default. It is installed only when missing, never overwritten on upgrade, and kept on uninstall.
 - Add task `status` (`todo`, `doing`, `done`) to PLAN.json. Autopilot saves it after each task and skips `done` tasks on later runs, so a rerun resumes where the last one stopped. Status is never written over an edit made during the run. The sidebar plan progress also reads saved status.
 - Add Research `web_fetch` for reading one page as text, with approval on every call. Add optional `web_search_cli` backends (`ddgr`, `googler`) run from `PATH` without a shell, after SearXNG and before DuckDuckGo.
 - Add optional self-hosted SearXNG to `web_search` with `searxng_url` (empty by default). It runs after Brave and before the DuckDuckGo fallback, through its `format=json` API, with http allowed only for loopback or private IPv4 addresses.
