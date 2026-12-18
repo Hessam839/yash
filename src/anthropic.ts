@@ -1,5 +1,5 @@
 import { attachmentText } from './attachments.ts';
-import { ProviderError, type Wire } from './provider.ts';
+import { ProviderError, inferFinish, type Wire } from './provider.ts';
 import type { Message, ToolCall } from './types.ts';
 
 export const ANTHROPIC_VERSION = '2026-10-21';
@@ -47,26 +47,43 @@ function toWire(messages: Message[]) {
   return out;
 }
 
+// Prompt caching: one ephemeral breakpoint each on the last system block, the last tool, and the last block of the last
+// user-role message (its tool results included). At most 3 of Anthropic's 4. Assistant blocks (Message.native) are never touched.
+// ponytail: always on, no config toggle; add one if a gateway rejects cache_control.
+const CACHE = { type: 'ephemeral' } as const;
+function cachedMessages(messages: Message[]) {
+  const out = toWire(messages);
+  const last = out.findLast((m) => m.role === 'user');
+  if (last?.content.length) last.content[last.content.length - 1] = { ...last.content.at(-1), cache_control: CACHE }; // a copy: history stays as is
+  return out;
+}
+
 // Anthropic Messages API: POST {base}/messages with named SSE events.
 export const anthropic: Wire = {
   api: 'anthropic',
   path: '/messages',
   headers: (apiKey) => ({ 'x-api-key': apiKey, 'anthropic-version': ANTHROPIC_VERSION }),
-  body: ({ model, max_tokens, reasoning_effort }, messages, tools) => ({
-    model, max_tokens, stream: true,
-    ...(reasoning_effort ? { thinking: { type: 'adaptive' }, output_config: { effort: reasoning_effort } } : {}),
-    system: messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n'),
-    messages: toWire(messages),
-    ...(tools.length ? { tools: tools.map((t) => ({ name: t.name, description: t.description, input_schema: t.parameters })) } : {}),
-  }),
+  body: ({ model, max_tokens, reasoning_effort }, messages, tools) => {
+    const system = messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n\n');
+    return {
+      model, max_tokens, stream: true,
+      ...(reasoning_effort ? { thinking: { type: 'adaptive' }, output_config: { effort: reasoning_effort } } : {}),
+      ...(system ? { system: [{ type: 'text', text: system, cache_control: CACHE }] } : {}),
+      messages: cachedMessages(messages),
+      ...(tools.length ? { tools: tools.map((t, i) => ({ name: t.name, description: t.description, input_schema: t.parameters,
+        ...(i === tools.length - 1 ? { cache_control: CACHE } : {}) })) } : {}),
+    };
+  },
   async read(events, onText, tick) {
     const blocks: any[] = [];
     const json: string[] = []; // partial tool input per block index
     let usage: Record<string, number | null> = {};
     let stop = '';
+    let stopped = false; // message_stop arrived: the stream ended cleanly
     for await (const ev of events) {
       if (ev.type === 'error') throw new ProviderError(RETRYABLE.test(ev.error?.type) ? 529 : 400, `${ev.error?.type}: ${ev.error?.message}`);
-      if (ev.type === 'message_start') usage = { ...ev.message?.usage };
+      if (ev.type === 'message_stop') stopped = true;
+      else if (ev.type === 'message_start') usage = { ...ev.message?.usage };
       else if (ev.type === 'message_delta') { // its usage is cumulative, so the latest value wins
         usage = { ...usage, ...ev.usage };
         stop = ev.delta?.stop_reason ?? stop;
@@ -93,12 +110,17 @@ export const anthropic: Wire = {
       tool_calls.push({ id: b.id, name: b.name, arguments: json[i] || JSON.stringify(b.input ?? {}) });
       if (json[i]) b.input = input(json[i]);
     });
+    const content = blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('');
     return {
-      content: blocks.filter((b) => b?.type === 'text').map((b) => b.text).join(''),
+      content,
       tool_calls,
-      finish_reason: FINISH[stop] ?? (stop || 'incomplete'),
+      // A gateway may send message_stop without any stop_reason; without message_stop the stream was cut.
+      finish_reason: FINISH[stop] ?? (stop || (stopped ? inferFinish(content, tool_calls) : 'incomplete')),
+      stream_end: stopped ? 'done' : 'eof',
       usage: 'input_tokens' in usage
-        ? { prompt_tokens: (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0), completion_tokens: usage.output_tokens ?? 0 }
+        ? { prompt_tokens: (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0), completion_tokens: usage.output_tokens ?? 0,
+          ...(typeof usage.cache_read_input_tokens === 'number' ? { cache_read_tokens: usage.cache_read_input_tokens } : {}),
+          ...(typeof usage.cache_creation_input_tokens === 'number' ? { cache_write_tokens: usage.cache_creation_input_tokens } : {}) }
         : null,
       // Thinking blocks and their signatures must return unmodified with the tool results of the same turn.
       native: blocks.filter((b) => b && (b.type !== 'text' || b.text.trim())),

@@ -101,3 +101,10 @@ test('config: web_search_fallback and duckduckgo_url defaults and validation', (
   for (const bad of ['http://html.duckduckgo.com/html/', 'https://u:p@html.duckduckgo.com/html/', 'https://html.duckduckgo.com/html/?q=x', 'https://html.duckduckgo.com/html/#x', ''])
     assert.throws(() => load({ duckduckgo_url: bad }), /invalid value for "duckduckgo_url"/, bad);
 });
+
+test('config: a provider api_key_env may be empty (keyless) or a variable name, nothing else', () => {
+  const v2 = (api_key_env: unknown) => file(JSON.stringify({ config_version: 2, default_provider: 'p', providers: { p: { api: 'openai', base_url: 'http://127.0.0.1:1/v1', api_key_env } } }));
+  assert.equal(loadConfig(v2('')).providers!.p.api_key_env, '');
+  assert.equal(loadConfig(v2('MY_KEY')).providers!.p.api_key_env, 'MY_KEY');
+  for (const bad of ['1KEY', 'A-B', 'A B']) assert.throws(() => loadConfig(v2(bad)), /providers\.p/, bad);
+});

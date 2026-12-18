@@ -2,13 +2,14 @@ import { DatabaseSync } from 'node:sqlite';
 
 // Closed vocabulary (fail-closed): an unknown type is a bug, not data.
 export const EVENT_TYPES = ['system/message', 'user/message', 'turn/start', 'request/header', 'assistant/message',
-  'assistant/attempt', 'tool/call', 'tool/result', 'turn/end',
+  'assistant/attempt', 'tool/call', 'tool/result', 'turn/notice', 'turn/retry', 'turn/end',
   'autopilot/start', 'autopilot/plan', 'autopilot/task', 'autopilot/check', 'autopilot/end'] as const;
 export type EventType = (typeof EVENT_TYPES)[number];
 export type EventRow = { session_id: string; seq: number; ts: string; type: EventType; payload: any };
 export type SessionRow = { id: string; created_at: string; model: string; cwd: string; name?: string | null };
 
-// ponytail: pattern redaction is a weak layer (known key shapes only). Upgrade: entropy scan or allow-list logging.
+// ponytail: pattern redaction is the fallback layer (known key shapes only); exact key-store values are always redacted
+// (loadRedactions at session start). Environment-only keys of unknown shape are not. Upgrade: entropy scan or allow-list logging.
 const SECRET = /\b(sk-[A-Za-z0-9_-]{16,}|AKIA[A-Z0-9]{16}\b|gh[pousr]_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._~+\/-]{16,})/g;
 const redactPattern = (s: string) => s.replace(SECRET, '[REDACTED]');
 // Exact values of keys loaded from the key store. Applied per string value, never to serialized JSON, so a short value cannot corrupt structure.
@@ -59,6 +60,15 @@ export class Store {
 
   setTheme(theme: string): void {
     this.db.prepare("INSERT INTO preferences(key, value) VALUES ('theme', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(theme);
+  }
+
+  layout(): string | undefined {
+    const value = this.db.prepare("SELECT value FROM preferences WHERE key = 'layout'").get()?.value;
+    return typeof value === 'string' ? value : undefined;
+  }
+
+  setLayout(layout: string): void {
+    this.db.prepare("INSERT INTO preferences(key, value) VALUES ('layout', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(layout);
   }
 
   persona(): string | undefined {

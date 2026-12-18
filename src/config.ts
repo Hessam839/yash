@@ -81,7 +81,7 @@ export function loadConfig(path?: string, overrides: Record<string, unknown> = {
     for (const [id, p] of Object.entries(providers)) {
       if (!id.trim() || !object(p) || Object.entries(p).some(([k,v]) => !['provider_name','api','base_url','model','api_key_env'].includes(k) || typeof v !== 'string') ||
           !(p.api === 'openai' || p.api === 'anthropic') || typeof p.base_url !== 'string' || !/^https?:\/\//i.test(p.base_url) || !URL.canParse(p.base_url) ||
-          (p.api_key_env !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(String(p.api_key_env)))) throw new Error(T.configBadValue(`providers.${id}`, 'provider settings'));
+          (p.api_key_env !== undefined && p.api_key_env !== '' && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(String(p.api_key_env)))) throw new Error(T.configBadValue(`providers.${id}`, 'provider settings'));
       profiles[id] = { provider_name: id, model: '', api_key_env: '', ...p, api: p.api, base_url: p.base_url };
     }
     for (const key of Object.keys(global)) if (key in profiles[default_provider] || key.startsWith('lm_studio_')) throw new Error(T.configUnknownKey(key));

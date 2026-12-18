@@ -35,6 +35,7 @@ test('help catalog and config report effective paths and settings without creden
   assert.match(help.text!, /\/help/);
   assert.match(help.text!, /\/status/);
   assert.match(help.text!, /\/log/);
+  assert.match(help.text!, /\/layout \[classic\|refresh\|zen\|cockpit\] — Choose a screen layout \(TUI only\)/);
 
   const configHelp = handleChatCommand('/help config', context);
   assert.equal(configHelp.handled, true);

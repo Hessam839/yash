@@ -143,12 +143,19 @@ export async function runAutopilot(o: RunOpts, idea?: string, saved?: { snapshot
     emit('autopilot/task', { task: number, status: 'started', goal: task.goal });
     await status?.set(i, 'doing');
     const prompt = T.autopilotBuilder(plan.brief, number, total_tasks, task);
-    const build = await turn('Build', prompt);
+    // A builder turn cut off by the provider (after its own in-turn retries) gets one continuation turn before the task fails.
+    const builder = async (p: string) => {
+      const first = await turn('Build', p);
+      if (stopped() || (first.reason !== 'provider_error' && first.reason !== 'length')) return first;
+      emit('autopilot/task', { task: number, status: 'retry', goal: task.goal, reason: first.reason });
+      return turn('Build', T.retryPrompt(first.reason));
+    };
+    const build = await builder(prompt);
     if (stopped() || build.reason !== 'done') return end(stopped() ?? build.reason, build.detail);
     let result = await check(number, task.check);
     // ponytail: one repair per failed check; raise only if real runs need more.
     if (!stopped() && result.is_error) {
-      const repair = await turn('Build', T.autopilotRepair(prompt, redact(result.content)));
+      const repair = await builder(T.autopilotRepair(prompt, redact(result.content)));
       if (stopped() || repair.reason !== 'done') return end(stopped() ?? repair.reason, repair.detail);
       result = await check(number, task.check);
     }

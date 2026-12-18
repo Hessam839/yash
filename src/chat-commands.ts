@@ -25,11 +25,13 @@ export const CHAT_COMMANDS: readonly Command[] = [
   { name: '/exit', summary: 'Quit chat', support: 'dispatch' },
   { name: '/git', summary: 'Refresh worktree after confirmation', support: 'tui' },
   { name: '/help', summary: 'Show command help', syntax: '/help [command|config]', support: 'local' },
+  { name: '/layout', summary: 'Choose a screen layout', syntax: '/layout [classic|refresh|zen|cockpit]', support: 'tui' },
   { name: '/load', summary: 'Load a workspace session', syntax: '/load <id-or-name>', support: 'dispatch' },
   { name: '/log', summary: 'Summarize the latest turn', syntax: '/log [session-id]', support: 'local' },
   { name: '/model', summary: 'Choose a model', support: 'tui' },
   { name: '/name', summary: 'Name this session', syntax: '/name <name>', support: 'dispatch' },
   { name: '/new', summary: 'Start a new session', support: 'dispatch' },
+  { name: '/retry', summary: 'Continue the last turn if it was interrupted (cut-off reply, cancel, crash, step limit)', support: 'local' },
   { name: '/save', summary: 'Save a named marker in the session’s local SQLite history (not an export or backup)', support: 'dispatch' },
   { name: '/sessions', summary: 'List workspace sessions', support: 'dispatch' },
   { name: '/status', summary: 'Show current workspace and session status', support: 'local' },
@@ -58,6 +60,7 @@ function latestTurn(events: EventRow[]): EventRow[] | undefined {
   const start = events.findLastIndex((e) => e.type === 'turn/start');
   if (start >= 0) return events.slice(start + 1);
 }
+const RETRYABLE = new Set<unknown>(['provider_error', 'length', 'cancelled', 'interrupted', 'max_steps']);
 const KNOWN_REASONS = new Set(['done', 'blocked', 'no_status', 'max_steps', 'stuck', 'length', 'provider_error', 'memory_error', 'cancelled', 'interrupted']);
 function summarize(events: EventRow[]): string {
   const turn = latestTurn(events);
@@ -93,6 +96,14 @@ export function handleChatCommand(input: string, context: ChatCommandContext): C
     const usage = stats.usage;
     return { handled: true, text: T.contextReport(sources, tools, count(stats.dropped_messages),
       usage ? [count(usage.estimated), count(usage.budget)] : undefined) };
+  }
+  if (commandName === '/retry') {
+    // Read from stored events, so it works after /load or --session; recover() has already closed a crashed turn.
+    if (raw.trim()) return { handled: true, text: 'Usage: /retry' };
+    const session = scopedSession(context, context.sessionId);
+    const reason = session && context.store.events(session.id).findLast((e) => e.type === 'turn/end')?.payload?.reason;
+    if (!RETRYABLE.has(reason)) return { handled: true, text: T.nothingToRetry };
+    return { handled: false, prompt: T.retryPrompt(reason) };
   }
   if (commandName === '/status') {
     const session = scopedSession(context, context.sessionId);

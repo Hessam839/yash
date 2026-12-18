@@ -23,7 +23,11 @@ const decodeEntities = (s: string) => s.replace(/&(#x[0-9a-f]{1,6}|#[0-9]{1,7}|[
 });
 export const stripHtml = (s: string) => decodeEntities(s.replace(/<[^>]{0,2000}>/g, '')).replace(/\s+/g, ' ').trim();
 
-export const httpUrl = (s: string) => { try { return ['http:', 'https:'].includes(new URL(s).protocol); } catch { return false; } };
+// The raw-string check matters: the URL parser turns 'http:///go/v1/x' into host 'go' and 'http:example.com' into a valid URL.
+export const httpUrl = (s: string) => {
+  if (!/^https?:\/\/[^/\\?#@\s]/i.test(s)) return false; // a non-empty host right after '//'
+  try { return ['http:', 'https:'].includes(new URL(s).protocol); } catch { return false; }
+};
 
 /** Numbered entries, whole entries only, never longer than max chars. */
 export function formatResults(results: Result[], max: number, header = ''): string {

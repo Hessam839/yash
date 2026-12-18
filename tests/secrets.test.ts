@@ -4,7 +4,8 @@ import { randomBytes } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { openSecrets, PROTECTORS, type Protector } from '../src/secrets.ts';
+import { loadRedactions, openSecrets, PROTECTORS, type Protector } from '../src/secrets.ts';
+import { Store } from '../src/db.ts';
 
 const temp = (p: string) => mkdtempSync(join(tmpdir(), `yash-secrets-${p}-`));
 // Fake DPAPI: the "blob" is the key XOR 0x5a, base64. Counts unwraps to check the per-process cache.
@@ -148,4 +149,35 @@ test('secrets: real DPAPI round-trip', { skip: process.platform !== 'win32' }, a
   const home = temp('home'), cwd = temp('ws');
   await openSecrets({ home, cwd, protector: PROTECTORS.dpapi }).set('YASH_API_KEY', SECRET);
   assert.equal(await openSecrets({ home, cwd, protector: PROTECTORS.dpapi }).get('YASH_API_KEY'), SECRET);
+});
+
+test('secrets: loadRedactions redacts every stored value by exact value; a corrupted entry is skipped', async () => {
+  const s = setup();
+  // Values matching no SECRET pattern, never resolved through resolveKey.
+  await s.open().set('PLAIN_KEY', 'zq9 plain value');
+  await s.open().set('BROKEN_KEY', 'must stay readable');
+  await s.open().set('Z_KEY', 'zz other stored value');
+  const f = JSON.parse(readFileSync(s.file, 'utf8'));
+  const tag = Buffer.from(f.entries.BROKEN_KEY.tag, 'base64'); tag[0] ^= 1;
+  f.entries.BROKEN_KEY.tag = tag.toString('base64');
+  writeFileSync(s.file, JSON.stringify(f));
+  const p = fake();
+  const warnings: string[] = [];
+  await loadRedactions(s.open(p), { warn: (m) => warnings.push(m) });
+  assert.equal(p.loads, 1);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /BROKEN_KEY/);
+  const db = new Store(join(temp('db'), 'yash.db'));
+  try {
+    db.createSession('s-1', 'm', s.cwd);
+    db.append('s-1', 'user/message', { content: 'a zq9 plain value b zz other stored value c must stay readable' });
+    assert.equal(db.events('s-1')[0].payload.content, 'a [REDACTED] b [REDACTED] c must stay readable');
+  } finally { db.close(); }
+});
+
+test('secrets: loadRedactions without a secrets file never calls the protector', async () => {
+  const s = setup();
+  const p = fake({ load: async () => { throw new Error('protector must not run'); } });
+  await loadRedactions(s.open(p), { warn: () => assert.fail('no warning expected') });
+  assert.equal(p.loads, 0);
 });

@@ -162,3 +162,38 @@ test('oversize tool output is shortened without changing prompt, call, or transc
   assert.ok(framedBytes(anthropic, fitted, tools) <= 1500);
   assert.equal(result.content, '🙂'.repeat(1000));
 });
+
+test('calibration: the first reported prompt_tokens scales later estimates; raw bytes before, without usage, and per instance', async (t) => {
+  const reply = (usage?: object) => {
+    const events = [{ choices: [{ index: 0, delta: { content: 'ok' }, finish_reason: 'stop' }] }, ...(usage ? [{ choices: [], usage }] : [])];
+    return new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('') + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } });
+  };
+  let next: Response;
+  t.mock.method(globalThis, 'fetch', async () => next);
+  const raw = framedBytes(openai, history, tools);
+  const usageOf = async (provider: HttpProvider) => {
+    let usage: any;
+    assert.equal(await provider.fitContext(history, tools, 7, (value) => { usage = value; }), history);
+    return usage;
+  };
+  const turn = async (provider: HttpProvider, usage?: object) => { next = reply(usage); await provider.complete(history, tools, () => {}); };
+
+  const p = make(openai, 1_000_000);
+  assert.deepEqual(await usageOf(p), { estimated: raw, budget: 1_000_000 }, 'before any usage: raw bytes, no calibrated field');
+  await turn(p);
+  assert.deepEqual(await usageOf(p), { estimated: raw, budget: 1_000_000 }, 'a reply without usage teaches nothing');
+  const tokens = Math.floor(raw / 4);
+  await turn(p, { prompt_tokens: tokens, completion_tokens: 1 });
+  const calibrated = await usageOf(p);
+  assert.equal(calibrated.estimated, Math.ceil(raw * (tokens / raw) * 1.1));
+  assert.ok(Math.abs(calibrated.estimated - raw * 0.275) <= 2);
+  assert.equal(calibrated.calibrated, true);
+  await turn(p, { prompt_tokens: raw * 3, completion_tokens: 1 });
+  assert.equal((await usageOf(p)).estimated, calibrated.estimated, 'the first ratio is kept for the session');
+
+  const high = make(openai, 1_000_000);
+  await turn(high, { prompt_tokens: raw * 2, completion_tokens: 1 });
+  assert.deepEqual(await usageOf(high), { estimated: raw, budget: 1_000_000 }, 'tokens above bytes: ratio 1, raw estimate');
+
+  assert.deepEqual(await usageOf(make(openai, 1_000_000)), { estimated: raw, budget: 1_000_000 }, 'a new instance starts uncalibrated');
+});

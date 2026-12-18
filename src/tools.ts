@@ -5,21 +5,86 @@ import { spawn, spawnSync } from 'node:child_process';
 import { SHELL_PIPE_DRAIN_GRACE_MS, type Config } from './config.ts';
 import type { ToolCall, ToolSchema } from './types.ts';
 import { appendMemory, knowledgeMemory, validateKnowledgeMemory } from './memory.ts';
-import { callFunction, callMcp, readSkill } from './registrations.ts';
+import { addRedaction } from './db.ts';
+import { callFunction, callMcp, listMcpTools, readSkill, registrationTools, sanitizeSchema, type McpRegistration, type McpSessions } from './registrations.ts';
+import { resolveKey } from './secrets.ts';
 import { webFetch, webSearch } from './web-search.ts';
+import { bar as chartBar, line as chartLine, table as chartTable, type ChartOpts, type Series } from './chart.ts';
+import { visible } from './text.ts';
+import { settingsDir } from './model-settings.ts';
+import { homedir } from 'node:os';
 
 // Research tools that prompt on every call, even under 'allow' or a session grant: scripts can change any file, and a fetched URL can carry workspace data out.
 export const RESEARCH_ALWAYS_ASK = new Set(['run_shell', 'run_node', 'web_fetch']);
 
 export type Approval = 'allowed' | 'rejected' | 'unavailable';
 export type AskUser = (question: string, options: string[]) => Promise<number | undefined>;
-export type ToolCtx = { cwd: string; planOnly?: boolean; markdownOnly?: boolean; approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>; askUser?: AskUser; config: Config; signal?: AbortSignal; loadCapabilities?: (names: string[]) => void; editFileDisclosed?: boolean; runCodeMode?: (code: string) => Promise<Out>; checks?: { output?: string }; patchDisclosed?: boolean };
-// ponytail: exact arguments only, in memory. Add explicit rule management before broader or persistent grants.
+export type ToolCtx = { approvalRules?: ApprovalRule[]; cwd: string; planOnly?: boolean; markdownOnly?: boolean; approve: (tool: string, args: Record<string, unknown>) => Promise<Approval>; askUser?: AskUser; config: Config; signal?: AbortSignal; loadCapabilities?: (names: string[]) => void; editFileDisclosed?: boolean; runCodeMode?: (code: string) => Promise<Out>; checks?: { output?: string }; patchDisclosed?: boolean };
+// ponytail: session grants are exact arguments, in memory. Persistent grants are opt-in prefix rules in <home>/.yash/approvals.json
+// (never the workspace), edited by hand; no management UI. Upgrade: a /approvals command if rules become common.
+export type ApprovalRule = { tool: string; command_prefix?: string; path_prefix?: string };
+const MAX_RULES = 100;
+const RULE_KEYS = new Set(['tool', 'command_prefix', 'path_prefix']);
+/** Reads <home>/.yash/approvals.json. Missing: no rules. Unsafe location or malformed: no rules plus a notice. Never throws. */
+export function readApprovalRules(cwd: string, home = homedir()): { rules: ApprovalRule[]; notice?: string } {
+  const bad = { rules: [], notice: 'approvals.json in the YASH home folder is malformed and was ignored; every call asks as usual.' };
+  let text: string;
+  try {
+    const dir = settingsDir(cwd, home); // refuses a home .yash inside the workspace or behind a link
+    const file = join(dir, 'approvals.json');
+    const entry = lstatSync(file, { throwIfNoEntry: false });
+    if (!entry) return { rules: [] };
+    if (!entry.isFile() || entry.size > 64 * 1024) return bad;
+    text = readFileSync(file, 'utf8');
+  } catch { return bad; }
+  try {
+    const v = JSON.parse(text);
+    const valid = (rule: any) => rule && typeof rule === 'object' && !Array.isArray(rule) && Object.keys(rule).every((k) => RULE_KEYS.has(k)) &&
+      ['run_shell', 'run_node', 'file_system'].includes(rule.tool) &&
+      (typeof rule.command_prefix === 'string') !== (typeof rule.path_prefix === 'string') &&
+      (rule.tool === 'file_system' ? typeof rule.path_prefix === 'string' : typeof rule.command_prefix === 'string') &&
+      ((rule.command_prefix ?? rule.path_prefix) as string).trim() !== '';
+    if (!v || v.version !== 1 || !Array.isArray(v.rules) || v.rules.length > MAX_RULES || !v.rules.every(valid)) return bad;
+    return { rules: v.rules.map(({ tool, command_prefix, path_prefix }: ApprovalRule) => ({ tool, ...(command_prefix !== undefined ? { command_prefix } : { path_prefix }) })) };
+  } catch { return bad; }
+}
+// Loaded once per process (one session); a new process reads the file again.
+let sessionRules: { rules: ApprovalRule[]; notice?: string } | undefined;
+export const approvalRules = (cwd: string) => sessionRules ??= readApprovalRules(cwd);
+let noticeShown = false;
+/** The malformed-file notice, returned once per process. */
+export const approvalRulesNotice = (cwd: string) => { const { notice } = approvalRules(cwd); if (!notice || noticeShown) return; noticeShown = true; return notice; };
+
+// Characters that chain, redirect, or substitute commands: a prefix rule never covers a command containing them.
+const SHELL_META = /[&|;<>`\r\n]|\$\(/;
+/** Whether a rule approves this call. Never for yash.config.json writes, Research always-ask tools, or memory confirmations. */
+export function ruleAllows(rules: ApprovalRule[], name: string, args: Record<string, unknown>, cwd: string, research = false): boolean {
+  if (!rules.length || (research && RESEARCH_ALWAYS_ASK.has(name)) || needsStorageConfirmation(name, args) || writesConfig(name, args, cwd)) return false;
+  if (name === 'run_shell' || name === 'run_node') {
+    const command = name === 'run_shell' ? args.command : args.code;
+    if (typeof command !== 'string' || SHELL_META.test(command)) return false;
+    return rules.some(({ tool, command_prefix: p }) => tool === name && p !== undefined && command.startsWith(p) &&
+      (command.length === p.length || /\s/.test(command[p.length]) || /\s$/.test(p)));
+  }
+  if (name !== 'file_system' || typeof args.path !== 'string') return false;
+  let target: string, root: string;
+  try { root = realPath(cwd); target = inside(root, realPath(inside(cwd, args.path))); } catch { return false; }
+  return rules.some(({ tool, path_prefix: p }) => {
+    if (tool !== 'file_system' || p === undefined) return false;
+    try {
+      const base = inside(root, p);
+      const rel = relative(base, target);
+      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+    } catch { return false; }
+  });
+}
 export const approvalKey = (tool: string, args: Record<string, unknown>) => JSON.stringify([tool, Object.entries(args).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)]);
 export function approvalLabel(config: Config, tool: string): string {
-  if (!Object.hasOwn(config.registrations, tool)) return tool;
-  const entry = config.registrations[tool];
+  const found = registrationTools(config.registrations).get(tool);
+  if (!found) return tool;
+  const { entry } = found;
   return entry.kind === 'mcp' ? `${tool} (MCP ${entry.tool} at ${JSON.stringify(entry.url)})`
+    : entry.kind === 'mcp_server' ? `${tool} (MCP ${found.tool} at ${JSON.stringify(entry.url)})`
     : `${tool} (${entry.kind} ${JSON.stringify(entry.path)})`;
 }
 export type ToolResult = { content: string; is_error: boolean; meta: Record<string, unknown> };
@@ -71,9 +136,19 @@ const topName = (root: string, abs: string) => normalizeName(relative(root, abs)
 
 function guardWrite(root: string, abs: string): void {
   const top = topName(root, abs);
-  // yash.config.json decides where the API key is sent; it is in reach when YASH works on its own repo.
   // ponytail: file tools only; approved shell commands can still write here. Upgrade: OS sandbox.
-  if (top === '.git' || top === '.yash' || top === 'yash.config.json' || /~\d/.test(top)) throw new Error(`writing to ${top} is not allowed`);
+  if (top === '.git' || top === '.yash' || /~\d/.test(top)) throw new Error(`writing to ${top} is not allowed`);
+}
+
+// yash.config.json decides where API keys go and which code runs: file writes to it always prompt, never auto-allowed or session-granted.
+// With cwd, symlinks are resolved too; without it (session grants) the check is lexical.
+const CONFIG_FILE = 'yash.config.json';
+export function writesConfig(name: string, args: Record<string, unknown>, cwd?: string): boolean {
+  if (name !== 'file_system' || typeof args.path !== 'string' || !['write_file', 'edit_file', 'apply_patch'].includes(args.operation as string)) return false;
+  const base = resolve('/w');
+  if (topName(base, resolve(base, args.path)) === CONFIG_FILE) return true;
+  if (!cwd) return false;
+  try { const root = realPath(cwd); return topName(root, realPath(resolve(cwd, args.path))) === CONFIG_FILE; } catch { return true; }
 }
 
 // Resolves symlinks in every existing part of a path, so a link cannot aim a read or write outside the workspace or into guarded state.
@@ -261,7 +336,82 @@ const obj = <const P extends Schema['properties']>(properties: P) => ({ type: 'o
 export const DEFERRED_TOOLS = new Set(['run_shell', 'run_node', 'update_memory', 'knowledge_memory', 'code_mode', 'git_diff', 'run_checks']);
 export const needsStorageConfirmation = (name: string, args: Record<string, unknown>) =>
   name === 'update_memory' || (name === 'knowledge_memory' && (args.operation === 'write' || args.operation === 'clear'));
-const availableForLoading = (config: Config, name: string) => ['edit_file', 'apply_patch'].includes(name) || DEFERRED_TOOLS.has(name) || Object.hasOwn(config.registrations, name);
+const availableForLoading = (config: Config, name: string) => ['edit_file', 'apply_patch'].includes(name) || DEFERRED_TOOLS.has(name) || registrationTools(config.registrations).has(name);
+// visualize: structured data drawn by src/chart.ts. Caps keep a single call cheap; every bad input is a short is_error reason.
+const VISUAL_CAPS = { rows: 200, columns: 50, points: 2000, series: 5 };
+const VISUALIZE: Tool = {
+  name: 'visualize',
+  // Kept short: this schema is sent with every Build request.
+  description: 'Draw a table, bar, or line chart for the user. They already see the chart: do not repeat its data; state the takeaway.',
+  needsApproval: false,
+  parameters: {
+    type: 'object',
+    properties: {
+      kind: { type: 'string', enum: ['table', 'bar', 'line'], description: 'table: columns+rows; bar: labels+values; line: series (+labels)' },
+      title: { type: 'string', description: 'Optional' },
+      width: { type: 'integer', description: '20-200, default 72' },
+      style: { type: 'string', enum: ['rounded', 'grid', 'minimal'], description: 'table only; default rounded' },
+      columns: { type: 'array', items: { type: 'string' }, description: `≤${VISUAL_CAPS.columns}` },
+      rows: { type: 'array', items: { type: 'array' }, description: `≤${VISUAL_CAPS.rows} rows of cells` },
+      labels: { type: 'array', items: { type: 'string' }, description: 'One per value or point' },
+      values: { type: 'array', items: { type: 'number' }, description: `≤${VISUAL_CAPS.rows}` },
+      series: { type: 'array', items: { type: 'object', properties: { name: { type: 'string' }, values: { type: 'array', items: { type: 'number' } } }, required: ['name', 'values'] },
+        description: `≤${VISUAL_CAPS.series}, equal lengths, ≤${VISUAL_CAPS.points} points` },
+    },
+    required: ['kind'],
+    additionalProperties: false,
+  },
+  bind: (raw) => {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { error: 'arguments must be a JSON object' };
+    const a = raw as Record<string, unknown>;
+    const strings = (v: unknown) => Array.isArray(v) && v.every((s) => typeof s === 'string');
+    const numbers = (v: unknown) => Array.isArray(v) && v.every((n) => typeof n === 'number');
+    const allowed: Record<string, string[]> = { table: ['columns', 'rows', 'style'], bar: ['labels', 'values'], line: ['series', 'labels'] };
+    const kind = a.kind as string;
+    if (!Object.hasOwn(allowed, kind)) return { error: 'kind must be table, bar, or line' };
+    const extra = Object.keys(a).find((k) => !['kind', 'title', 'width', ...allowed[kind]].includes(k));
+    if (extra) return { error: `unexpected argument "${extra}" for ${kind}` };
+    if (a.title !== undefined && (typeof a.title !== 'string' || a.title.length > 200)) return { error: 'title must be a string of at most 200 characters' };
+    if (a.width !== undefined && (!Number.isInteger(a.width) || (a.width as number) < 20 || (a.width as number) > 200)) return { error: 'width must be an integer from 20 to 200' };
+    const opts = { title: a.title as string | undefined, width: a.width as number | undefined };
+    let draw: () => string[];
+    if (kind === 'table') {
+      const { columns, rows } = a;
+      if (!strings(columns) || !(columns as string[]).length) return { error: 'columns must be a non-empty list of strings' };
+      if ((columns as string[]).length > VISUAL_CAPS.columns) return { error: `at most ${VISUAL_CAPS.columns} columns` };
+      if (!Array.isArray(rows) || !rows.every((r) => Array.isArray(r) && r.every((c) => c === null || ['string', 'number', 'boolean'].includes(typeof c))))
+        return { error: 'rows must be a list of lists of strings, numbers, booleans, or null' };
+      if (rows.length > VISUAL_CAPS.rows) return { error: `at most ${VISUAL_CAPS.rows} rows` };
+      if (rows.some((r) => r.length > VISUAL_CAPS.columns)) return { error: `at most ${VISUAL_CAPS.columns} cells per row` };
+      if (a.style !== undefined && !['rounded', 'grid', 'minimal'].includes(a.style as string)) return { error: 'style must be rounded, grid, or minimal' };
+      draw = () => chartTable(columns as string[], rows, { ...opts, style: a.style as ChartOpts['style'] });
+    } else if (kind === 'bar') {
+      const { labels, values } = a;
+      if (!strings(labels) || !numbers(values)) return { error: 'labels must be a list of strings and values a list of numbers' };
+      if ((labels as string[]).length !== (values as number[]).length) return { error: 'labels and values must have the same length' };
+      if ((values as number[]).length > VISUAL_CAPS.rows) return { error: `at most ${VISUAL_CAPS.rows} bars` };
+      draw = () => chartBar(labels as string[], values as number[], opts);
+    } else {
+      const { series, labels } = a;
+      if (!Array.isArray(series) || !series.length || !series.every((s) => s && typeof s === 'object' && typeof s.name === 'string' && numbers(s.values)))
+        return { error: 'series must be a non-empty list of {name, values} with numeric values' };
+      if (series.length > VISUAL_CAPS.series) return { error: `at most ${VISUAL_CAPS.series} series` };
+      if (series.some((s) => s.values.length > VISUAL_CAPS.points)) return { error: `at most ${VISUAL_CAPS.points} points per series` };
+      if (labels !== undefined && (!strings(labels) || (labels as string[]).length !== series[0].values.length)) return { error: 'labels must be a list of strings, one per point' };
+      draw = () => {
+        const lines = chartLine(series as Series[], opts);
+        if (!labels || !(labels as string[]).length) return lines;
+        // x-axis range under the axis line, before the legend
+        const l = labels as string[];
+        const w = Math.max(...lines.map((s) => [...s].length));
+        const range = [...visible(`x: ${l[0]}${l.length > 1 ? ` … ${l.at(-1)}` : ''}`.replace(/[\r\n\t]/g, ' '))].slice(0, w).join('');
+        return [...lines.slice(0, -1), range, lines.at(-1)!];
+      };
+    }
+    return { args: a, run: () => ({ content: draw().join('\n') }) }; // chart.ts throws for non-finite numbers; execute reports it
+  },
+};
+
 const TOOLS: Tool[] = [
   defineTool({ name: 'load_capabilities', description: 'Expose additional tool schemas starting with the next request, for this turn only. Does not grant approval.', needsApproval: false,
     parameters: obj({ capabilities: { type: 'array', items: { type: 'string' }, description: 'Capability names: edit_file or apply_patch (file_system operations), run_shell, run_node, git_diff, run_checks, update_memory, knowledge_memory, code_mode, or an ext_ name from list_capabilities' } }),
@@ -275,7 +425,7 @@ const TOOLS: Tool[] = [
     } }),
   defineTool({ name: 'list_capabilities', description: 'List registered function, MCP tool, and skill names with short descriptions. Does not load schemas or run extensions.', needsApproval: false,
     parameters: obj({}),
-    run: (_, { config }) => ({ content: JSON.stringify(Object.entries(config.registrations).map(([name, { kind, description }]) => ({ name, kind, description }))) }) }),
+    run: (_, { config }) => ({ content: JSON.stringify([...registrationTools(config.registrations)].map(([name, { entry: { kind, description } }]) => ({ name, kind, description }))) }) }),
   defineTool({ name: 'ask_user', description: 'Ask the user one question with 2–9 distinct choices. Use when their decision is needed, not as tool approval. Returns the selected choice.', needsApproval: false,
     parameters: obj({ question: str('Single-line question, up to 200 characters'), options: { type: 'array', items: { type: 'string' }, description: '2–9 distinct single-line choices, up to 80 characters each' } }),
     run: async ({ question, options }, { askUser, signal }) => {
@@ -287,6 +437,7 @@ const TOOLS: Tool[] = [
         return { content: 'No user choice received. Do not assume an answer.', is_error: true };
       return { content: JSON.stringify({ choice, option: options[choice - 1] }) };
     } }),
+  VISUALIZE,
   defineTool({ name: 'update_memory', description: 'Save one durable lesson or user preference for future turns. Global scope affects all workspaces. Requires confirmation each time. Never include secrets.', needsApproval: true,
     parameters: obj({ scope: str('project or global'), note: str('One concise line to append') }),
     run: ({ scope, note }, { cwd }) => {
@@ -567,21 +718,93 @@ export const toolSchema = (name: string): ToolSchema => {
 };
 export const TOOL_SCHEMAS: ToolSchema[] = [...TOOLS.filter(({ name }) => name !== 'web_search' && name !== 'web_fetch').map(({ name, description, parameters }) => ({ name, description, parameters })), fileSystemSchema(false)];
 
-export function registeredTools(config: Config): ReadonlyMap<string, Tool> {
-  return new Map(Object.entries(config.registrations).map(([name, entry]) => {
-    const parameters = { ...obj(Object.fromEntries((entry.kind === 'skill' ? [] : entry.args).map(key => [key, str(`Value for ${key}`)]))), additionalProperties: false };
+// The MCP key named by api_key_env, resolved at call time (environment, then key store) and added to log redaction. undefined: no key configured.
+async function mcpKey(entry: { api_key_env?: string }, cwd: string): Promise<{ key?: string; missing?: string }> {
+  if (!entry.api_key_env) return {};
+  const key = await resolveKey(entry.api_key_env, { cwd, warn: () => {} });
+  if (!key) return { missing: `${entry.api_key_env} is not set. Run 'yash keys set ${entry.api_key_env}' or set the environment variable; nothing was sent.` };
+  addRedaction(key);
+  return { key };
+}
+// pool: the turn's mcp_server sessions (reused per entry ID); without it every call opens and closes its own session.
+type McpTarget = Pick<McpRegistration, 'url' | 'tool' | 'api_key_env'>;
+const callMcpTool = async (entry: McpTarget, args: Record<string, unknown>, cwd: string, config: Config, signal?: AbortSignal, pool?: { sessions: McpSessions; id: string }): Promise<Out> => {
+  const { key, missing } = await mcpKey(entry, cwd);
+  if (missing) return { content: missing, is_error: true };
+  const deadline = AbortSignal.any([AbortSignal.timeout(config.request_timeout_ms), ...(signal ? [signal] : [])]);
+  const out = pool ? await pool.sessions.call(pool.id, entry, entry.tool, args, config.max_file_bytes, deadline, key)
+    : await callMcp(entry, args, config.max_file_bytes, deadline, key);
+  return key ? { ...out, content: out.content.replaceAll(key, '[REDACTED]') } : out; // a server echoing the token must not hand it to the model
+};
+
+export type SchemaLoad = { schemas: ReadonlyMap<string, Schema>; skipped: { name: string; reason: string }[] };
+/**
+ * Server inputSchemas for schema 'server' MCP registrations and every allowlisted mcp_server tool, keyed by exposed name.
+ * A registration (or allowlisted tool) whose schema cannot be loaded or checked is skipped with a fixed reason.
+ */
+export async function loadServerSchemas(config: Config, cwd: string, signal?: AbortSignal): Promise<SchemaLoad> {
+  const schemas = new Map<string, Schema>();
+  const skipped: SchemaLoad['skipped'] = [];
+  for (const [name, entry] of Object.entries(config.registrations)) {
+    if (entry.kind !== 'mcp_server' && (entry.kind !== 'mcp' || entry.schema !== 'server')) continue;
+    signal?.throwIfAborted();
+    const { key, missing } = await mcpKey(entry, cwd);
+    if (missing) { skipped.push({ name, reason: `${entry.api_key_env} is not set` }); continue; }
+    let listed: Map<string, unknown>;
+    // The list has its own deadline, not the turn's signal, so one cancelled turn never caches a failure for later turns.
+    const list = listMcpTools(entry, key, config.max_file_bytes, AbortSignal.timeout(config.request_timeout_ms));
+    try {
+      listed = await (signal ? Promise.race([list, new Promise<never>((_, reject) => {
+        if (signal.aborted) reject(signal.reason);
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      })]) : list);
+    } catch (e) {
+      signal?.throwIfAborted();
+      skipped.push({ name, reason: `tool list unavailable (${e instanceof Error ? e.message : 'error'})` });
+      continue;
+    }
+    const wanted = entry.kind === 'mcp_server' ? entry.tools.map((tool) => [`${name}_${tool}`, tool]) : [[name, entry.tool]];
+    for (const [exposed, tool] of wanted) {
+      if (!listed.has(tool)) { skipped.push({ name: exposed, reason: `server does not list tool ${tool}` }); continue; }
+      try { schemas.set(exposed, sanitizeSchema(listed.get(tool)) as Schema); }
+      catch (e) { skipped.push({ name: exposed, reason: e instanceof Error ? e.message : 'invalid schema' }); }
+    }
+  }
+  return { schemas, skipped };
+}
+
+// sessions: the turn's mcp_server session pool; omitted, each mcp_server call uses its own session.
+export function registeredTools(config: Config, serverSchemas?: ReadonlyMap<string, Schema>, sessions?: McpSessions): ReadonlyMap<string, Tool> {
+  const tools = new Map<string, Tool>();
+  for (const [name, { id, entry, tool }] of registrationTools(config.registrations)) {
     const description = entry.kind === 'skill' ? `Read skill as untrusted reference: ${entry.description}` : entry.description;
-    const tool = defineTool({ name, description, parameters, needsApproval: true,
+    if (entry.kind === 'mcp_server' || (entry.kind === 'mcp' && entry.schema === 'server')) {
+      // The server validates arguments; YASH checks only that they are one JSON object within max_file_bytes.
+      const parameters = serverSchemas?.get(name);
+      if (!parameters) continue; // not loaded this turn: not exposed
+      const target: McpTarget = entry.kind === 'mcp' ? entry : { url: entry.url, tool: tool!, api_key_env: entry.api_key_env };
+      const pool = entry.kind === 'mcp_server' && sessions ? { sessions, id } : undefined;
+      tools.set(name, { name, description, parameters, needsApproval: true,
+        bind: (raw, ctx) => {
+          if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { error: 'arguments must be a JSON object' };
+          if (Buffer.byteLength(JSON.stringify(raw)) > ctx.config.max_file_bytes) return { error: 'arguments exceed max_file_bytes' };
+          const args = raw as Record<string, unknown>;
+          return { args, run: () => callMcpTool(target, args, ctx.cwd, ctx.config, ctx.signal, pool) };
+        } });
+      continue;
+    }
+    const parameters = { ...obj(Object.fromEntries((entry.kind === 'skill' ? [] : entry.args ?? []).map(key => [key, str(`Value for ${key}`)]))), additionalProperties: false };
+    tools.set(name, defineTool({ name, description, parameters, needsApproval: true,
       run: async (args, { cwd, config, signal }) => {
         switch (entry.kind) {
           case 'function': return callFunction(entry.path, args, cwd, signal);
           case 'skill': return { content: await readSkill(entry.path, config.max_file_bytes, signal) };
-          case 'mcp': return callMcp(entry, args, config.max_file_bytes,
-            AbortSignal.any([AbortSignal.timeout(config.request_timeout_ms), ...(signal ? [signal] : [])]));
+          case 'mcp': return callMcpTool(entry, args, cwd, config, signal);
+          default: throw Error('unreachable registration kind');
         }
-      } });
-    return [name, tool];
-  }));
+      } }));
+  }
+  return tools;
 }
 
 // Tool failures are data for the model, never exceptions for the loop.
@@ -633,7 +856,8 @@ export async function execute(name: string, argsJson: string, ctx: ToolCtx, regi
     return fail('expected run with command or output with optional offset');
   if (tool.needsApproval || confirmStorage || (name === 'run_checks' && args.operation === 'run')) {
     const mode = ctx.config.approval;
-    meta.approval = mode === 'disable' ? 'rejected' : mode === 'allow' && !extension && !confirmStorage && !(ctx.markdownOnly && RESEARCH_ALWAYS_ASK.has(name)) ? 'allowed'
+    meta.approval = mode === 'disable' ? 'rejected' : mode === 'allow' && !extension && !confirmStorage && !writesConfig(name, args, ctx.cwd) && !(ctx.markdownOnly && RESEARCH_ALWAYS_ASK.has(name)) ? 'allowed'
+      : !extension && ruleAllows(ctx.approvalRules ?? approvalRules(ctx.cwd).rules, name, args, ctx.cwd, ctx.markdownOnly) ? (meta.approval_rule = true, 'allowed')
       : await Promise.resolve().then(() => ctx.approve(name, args)).catch(() => 'unavailable');
     if (meta.approval !== 'allowed') return fail(`approval ${meta.approval}: ${name} was not executed`);
   }

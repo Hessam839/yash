@@ -75,6 +75,31 @@ npm link
 
 `provider_name` is an optional TUI label. When blank or omitted, the header shows the API protocol name.
 
+### Adding a provider (`yash add-provider`)
+
+```text
+yash add-provider                  interactive; or --config file to edit another config
+```
+
+It asks, in this order:
+
+1. provider ID (`a-z`, `0-9`, `-`, `_`, at most 32);
+2. a `y` to replace the provider if the ID already exists;
+3. display name (default: the ID);
+4. API type, `openai` or `anthropic` (default `openai`);
+5. base URL (http or https, no credentials, query, or fragment);
+6. model (optional; empty lets `/model` pick from the catalog);
+7. API key (hidden; empty for keyless local servers);
+8. whether to make it the default provider.
+
+- **Piped stdin:** supply the same answers one per line. A wrong answer or missing line exits 1 without saving.
+- **Where things go:**
+  - The provider goes into the trusted config: `--config`, or the `yash.config.json` next to the harness, never the workspace.
+  - The key goes into the encrypted key store as `<ID uppercased, - as _>_API_KEY`, for example `ROUTER_9_API_KEY` for `router-9`. It's never written to the config.
+- **Old configs:** a version-1 config is converted to version 2. Its existing provider becomes profile `default` (key `YASH_API_KEY`), its LM Studio settings become profile `lmstudio`, and all other settings are kept.
+- **Safe write:** the file is checked first and replaced atomically, so on any error the old file is untouched.
+- **Connection probe:** afterwards it calls `{base_url}/models` with the new key and prints `connection OK (N models)`, or a warning with the HTTP status. A failed probe still exits 0, since the provider is saved.
+
 ### Encrypted key store (`yash keys`)
 
 API keys no longer have to live in environment variables. Store them under their environment-variable names:
@@ -92,9 +117,66 @@ yash keys remove YASH_API_KEY
 - Resolution order: a non-empty environment variable, then the key store, then the built-in default (`lm-studio` for LM Studio). Environment variables still work unchanged, which keeps CI setups as they are.
 - Loaded keys are never written to `process.env` or child processes, and a stored key echoed by the model or a tool is saved in session events as `[REDACTED]`.
 
+### MCP servers with an API key (TinyFish example)
+
+An `mcp_server` registration covers one server: `tools` lists exactly which server tools to expose (required), each as `<id>_<tool>` with the server's own argument schema. All calls to it within a turn share one MCP session. `api_key_env` names a key; YASH sends it as `Authorization: Bearer` to that URL only, and redacts it from results and logs. For TinyFish web search and page fetch:
+
+```text
+yash keys set TINYFISH_API_KEY
+```
+
+```json
+"registrations": {
+  "ext_tinyfish": { "kind": "mcp_server", "url": "https://agent.tinyfish.ai/mcp", "tools": ["search", "fetch_content"], "api_key_env": "TINYFISH_API_KEY", "description": "TinyFish web search and page fetch" }
+}
+```
+
+This exposes `ext_tinyfish_search` and `ext_tinyfish_fetch_content`. The older one-tool `mcp` entries (`"kind": "mcp"`, `"tool"`, `"schema": "server"`) still work.
+
+Every call still asks for approval. Never register tools that spend money (for example `top_up_wallet`). If `run_web_automation` returns an error, the run may still be executing: check `get_run` or `list_runs` before retrying. Details: [docs/reference.md](docs/reference.md#mcp-servers).
+
+### Troubleshooting: `model error: incomplete`
+
+The provider's reply stream ended without a finish reason, usually because a gateway cut a long stream. YASH now resends a cut-off or empty reply in the same step, up to `max_attempts` times (1 s, 2 s, 4 s apart), showing `Reply was cut off (incomplete); retrying 2/3`. If every attempt fails:
+
+- type `/retry` in the same session to continue the task (tool results already done are kept; it also works after `/load`);
+- in Autopilot, a cut-off builder turn gets one continuation turn automatically; if the run still stops, run `/autopilot` again, since tasks saved as `done` are skipped;
+- check `stream_end` (`done` or `eof`) in `yash log <session> --json` to see how each stream ended.
+
+Details: [docs/reference.md](docs/reference.md).
+
+### Anthropic prompt caching
+
+With `api: "anthropic"`, YASH always uses prompt caching. It marks three cache breakpoints:
+
+- the system prompt;
+- the last tool definition;
+- the last block of the latest user or tool-result message.
+
+There is no setting to turn it off; for a gateway that rejects `cache_control`, use the `openai` wire.
+
+- **Metrics:** `yash metrics` and the TUI TOKENS section show `cache read tokens` and `cache write tokens` when the provider reports them.
+- **Extended thinking:** still controlled by `reasoning_effort`.
+
+### Charts and tables
+
+- **`visualize` tool:** the model can call it to draw a `table` (`columns` + `rows`), a `bar` chart (`labels` + `values`), or a `line` chart (`series` of `{name, values}`, with optional x `labels`).
+  - **Options:** optional `title` and `width` (20–200, default 72).
+  - **Limits:** 200 rows or bars, 50 columns, 5 series, and 2000 points per series.
+  - **Approval:** none needed.
+  - **Modes:** offered in Build, Plan, and Research, but not in Conversation or the Autopilot planner.
+  - **Display:** the full-screen chat shows the chart in place of the tool summary; line mode prints it to stdout; `--json` prints none.
+- **Markdown tables:** in the full-screen chat, a complete Markdown table in a reply is drawn as a boxed table that fits the chat width.
+  - **Left raw:** tables still streaming, tables in code fences, and tables too wide to fit.
+  - **Display only:** the saved message, the model's context, and line-mode output keep the raw Markdown.
+- **Table styles:** `visualize` takes an optional `style` for tables: `rounded` (default, `╭ ╮ ╰ ╯` corners), `grid` (the square frame used before), or `minimal` (no frame, columns separated by two spaces, one rule under the header).
+- **Wrapping:** long body cells wrap onto extra lines at spaces instead of being cut with `…`. Header cells are still cut.
+- **Full-screen chat display:** table headers show in the theme's accent colour and frame rules are dimmed. Charts are redrawn to fit the chat column of the current layout; the stored result and the model's copy keep the tool's own width. A chart is fitted once, when it arrives.
+- **Wide characters:** CJK characters and emoji count as two terminal cells, so tables and chat rows stay aligned.
+
 ### Full-screen chat modes
 
-Modes are available on the release branch but not in the published v1.3.0 installer. Press **Ctrl+M** while idle to cycle **Build**, **Plan**, **Research**, and **Conversation**. The bottom line shows the current mode. If Ctrl+M acts like Enter in your terminal, press **Ctrl+]** instead.
+Modes are available on the release branch but not in the published v1.3.0 installer. Press **Ctrl+]** while idle to cycle **Build**, **Plan**, **Research**, and **Conversation**. The bottom line shows the current mode.
 
 Press **Ctrl+P** to cycle personas: **Balanced** (default, no extra guidance), **Analytical** (tradeoffs), **Creative** (alternatives), **Detail-oriented** (edge cases), and **Concise** (essentials). The bottom line shows the active persona. It guides style only, applies from the next turn, and is saved per workspace.
 
@@ -132,7 +214,7 @@ Status comes from the task `status` saved in `PLAN.json`, plus Autopilot task ev
 
 The sidebar refreshes at startup, on resize, and by polling using only Git queries over refs, objects, and the cached index: branch, upstream ahead/behind, and **staged** line totals. It never runs `status` or a worktree diff, and it disables fsmonitor and lazy fetch so configured programs do not run. It never implies the worktree is clean. In Build mode with approvals enabled, `/git` offers an on-demand worktree snapshot after a fresh confirmation that Git may run configured filters.
 
-In full-screen chat, press **Ctrl+Enter** to queue the draft. Use **Ctrl+G** if your terminal cannot distinguish Ctrl+Enter from Enter. Queued prompts start automatically in first-in, first-out order, one turn at a time. If chat is idle, the first prompt starts immediately. Tool approvals still apply, and unqueued drafts stay in the composer. **Ctrl+C** cancels the current turn and pauses pickup. Press **Ctrl+Y** with an empty composer to load the next queued prompt, then **Enter** to resume. Each session's queue lasts until exit.
+In full-screen chat, press **Ctrl+Enter** to queue the draft. Queued prompts start automatically in first-in, first-out order, one turn at a time. If chat is idle, the first prompt starts immediately. Tool approvals still apply, and unqueued drafts stay in the composer. **Ctrl+C** cancels the current turn and pauses pickup. Press **Ctrl+Y** with an empty composer to load the next queued prompt, then **Enter** to resume. Each session's queue lasts until exit.
 
 **Attachments:** In interactive chat, enter `/attach "G:\yash-tui-problem.JPG"`, then
 send your question. One pending file per prompt: JPEG/PNG up to 4 MiB or UTF-8
@@ -143,9 +225,20 @@ you do not want sent or stored.
 
 **Themes:** In full-screen chat, open `/themes` and use ↑/↓ to preview any of 10 palettes live. Press **Enter** to apply and save the palette for future launches in this workspace, or **Esc** to discard the preview. No restart needed.
 
+**Layouts:** The full-screen chat has four layouts:
+
+- **Classic** (default): the original frame with a right sidebar.
+- **Refresh:** a header with a context gauge, `▍` markers on your and YASH's messages, a `┃` rail beside tool lines, and a rounded input box.
+- **Zen:** one centred chat column at most 88 cells wide, with no sidebar. Press **Ctrl+B** to show or hide the sidebar as a floating panel.
+- **Cockpit:** the chat on the left and a right pane of about 45% with tabs **Activity** (recent tool calls with status and duration), **Diff** (the last successful edit), **Plan**, and **Session**. With an empty input box, **Tab** cycles the tabs; **F2** opens Diff and **F3** opens Plan.
+
+Open `/layout` to preview layouts with ↑/↓; **Enter** applies and saves, **Esc** discards the preview. `/layout <name>` (for example `/layout zen`, any case) applies directly. **Ctrl+T** cycles layouts while no turn is running. The confirmed layout is saved per workspace, and Classic is used when nothing (or an unknown value) is saved. Layout and theme are independent. On narrow terminals the display falls back without changing the saved choice: Cockpit below 110 columns shows Refresh, and Classic and Refresh collapse the sidebar to one summary row below 80 columns. Zen works down to the 40×10 minimum.
+
 **Numbered questions:** YASH can ask you to pick one of 2–9 choices. Press its number in full-screen chat, or type the number and press **Enter** in line mode. Without a terminal, YASH does not choose for you.
 
 **Tool approval `(1/2/3)`:** Press **1** to allow once, **2** to always allow the exact tool call in this session, or **3** to deny. **y** and **n** still work for allow once and deny. No Ctrl+R step. Remembered approvals clear when you switch sessions, set an approval mode, or exit.
+
+**Persistent approval rules (opt-in):** `~/.yash/approvals.json` holds rules such as `{ "version": 1, "rules": [{ "tool": "run_shell", "command_prefix": "npm test" }, { "tool": "file_system", "path_prefix": "src" }] }`. It is read only from your home folder, never the workspace. A command rule matches at a word boundary and never a command with `& | ; < >`, a backtick, `$(` or a newline; a path rule matches paths inside that workspace folder. Rules never cover `yash.config.json` writes, Research always-ask tools, memory confirmations, or extensions. Details: [docs/reference.md](docs/reference.md#persistent-approval-rules-yashapprovalsjson).
 
 **Memory:** Create `~/.yash/memory.md` for preferences across projects, or
 `YASH_MEMORY.md` in your workspace root for project decisions and conventions.

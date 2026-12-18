@@ -1,5 +1,5 @@
 import { attachmentText } from './attachments.ts';
-import type { Wire } from './provider.ts';
+import { inferFinish, type Wire } from './provider.ts';
 import type { Message, ToolCall, Usage } from './types.ts';
 
 // Only the fields Chat Completions defines are sent: strict servers reject unknown ones (native, is_error).
@@ -25,9 +25,9 @@ export const openai: Wire = {
     ...(reasoning_effort ? { reasoning_effort } : {}),
     ...(tools.length ? { tools: tools.map((t) => ({ type: 'function', function: t })) } : {}),
   }),
-  async read(events, onText, tick) {
+  async read(events, onText, tick, ended) {
     let content = '';
-    let finish = 'incomplete'; // stays 'incomplete' if the stream ends without a finish_reason
+    let finish = ''; // none yet: inferred after [DONE], otherwise 'incomplete'
     let usage: Usage | null = null;
     const calls: ToolCall[] = [];
     for await (const ev of events) {
@@ -48,6 +48,9 @@ export const openai: Wire = {
         if (tc.function?.arguments) call.arguments += tc.function.arguments;
       }
     }
-    return { content, tool_calls: calls.filter(Boolean), finish_reason: finish, usage };
+    const tool_calls = calls.filter(Boolean);
+    // A gateway may end with [DONE] and never send finish_reason. Without [DONE] the stream was cut.
+    if (!finish) finish = ended() === 'done' ? inferFinish(content, tool_calls) : 'incomplete';
+    return { content, tool_calls, finish_reason: finish, usage };
   },
 };

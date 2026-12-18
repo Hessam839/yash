@@ -354,10 +354,100 @@ test('loop: a reply that ended for any other reason (refusal, cut stream) is a v
 test('loop: provider failure and empty reply end the turn visibly (CT-04)', async () => {
   const failed = await runTurn(setup([{ error: 'HTTP 401: bad key' }]).opts, 'x');
   assert.deepEqual({ reason: failed.reason, detail: failed.detail }, { reason: 'provider_error', detail: 'HTTP 401: bad key' });
-  const s = setup([{ content: '' }]);
+  // An empty reply is retried; after max_attempts empty replies the turn ends visibly.
+  const s = setup(Array.from({ length: DEFAULTS.max_attempts }, () => ({ content: '' })), { retryDelayMs: 1 });
   const empty = await runTurn(s.opts, 'x');
   assert.deepEqual({ reason: empty.reason, detail: empty.detail }, { reason: 'provider_error', detail: 'empty reply' });
   assert.deepEqual(history(s.store.events(s.sessionId)).map((m) => m.role), ['system', 'user']);
+});
+
+test('loop: a cut-off reply is resent in the same step; its partial text and tool calls never count', async () => {
+  const s = setup([
+    { content: 'نیمه', tool_calls: [call('file_system', { operation: 'write_file', path: 'a.txt', content: 'x' })], finish_reason: 'incomplete' },
+    { content: 'STATUS: DONE' },
+  ], { retryDelayMs: 1 });
+  const r = await runTurn(s.opts, 'x');
+  assert.deepEqual([r.reason, r.steps], ['done', 1]);
+  assert.equal(s.provider.requests.length, 2);
+  assert.deepEqual(s.provider.requests[1], s.provider.requests[0], 'the same request, no partial message');
+  assert.equal(existsSync(join(s.cwd, 'a.txt')), false, 'cut-off tool call never ran');
+  assert.ok(!s.types().includes('tool/call'));
+  assert.equal(s.types().filter((t) => t === 'assistant/attempt').length, 1);
+  assert.deepEqual(s.store.events(s.sessionId).filter((e) => e.type === 'turn/retry').map((e) => e.payload),
+    [{ step: 1, attempt: 2, max: DEFAULTS.max_attempts, reason: 'incomplete' }]);
+  assert.deepEqual(history(s.store.events(s.sessionId)).map((m) => m.role), ['system', 'user', 'assistant']);
+});
+
+test('loop: an empty reply then a good one recovers; max_attempts cut-offs end with incomplete', async () => {
+  const s = setup([{ content: '' }, { content: 'STATUS: DONE' }], { retryDelayMs: 1 });
+  assert.equal((await runTurn(s.opts, 'x')).reason, 'done');
+  assert.equal(s.store.events(s.sessionId).find((e) => e.type === 'turn/retry')?.payload.reason, 'empty reply');
+
+  const config = { ...DEFAULTS, max_attempts: 4 };
+  const cut = setup(Array.from({ length: 5 }, () => ({ content: 'x', finish_reason: 'incomplete' })), { config, retryDelayMs: 1 });
+  const r = await runTurn(cut.opts, 'x');
+  assert.deepEqual({ reason: r.reason, detail: r.detail, steps: r.steps }, { reason: 'provider_error', detail: 'incomplete', steps: 1 });
+  assert.equal(cut.provider.requests.length, 4, 'exactly max_attempts requests');
+  assert.equal(cut.types().filter((t) => t === 'turn/retry').length, 3);
+});
+
+test('loop: length is not retried, and a cancel during the wait ends cancelled with no further request', async () => {
+  const s = setup([{ content: 'x', finish_reason: 'length' }, { content: 'STATUS: DONE' }], { retryDelayMs: 1 });
+  assert.equal((await runTurn(s.opts, 'x')).reason, 'length');
+  assert.equal(s.provider.requests.length, 1);
+
+  const controller = new AbortController();
+  const c = setup([{ content: 'x', finish_reason: 'incomplete' }, { content: 'STATUS: DONE' }], {
+    retryDelayMs: 10_000, signal: controller.signal,
+    onEvent: (type) => { if (type === 'turn/retry') setTimeout(() => controller.abort(), 20); },
+  });
+  const started = Date.now();
+  const r = await runTurn(c.opts, 'x');
+  assert.equal(r.reason, 'cancelled');
+  assert.ok(Date.now() - started < 5_000, 'the wait was cancelled');
+  assert.equal(c.provider.requests.length, 1);
+});
+
+test('loop: visualize draws each kind as tool result text; bad or oversized input is a short tool error', async () => {
+  const vis = (args: unknown) => call('visualize', args);
+  const good = [
+    vis({ kind: 'table', columns: ['k', 'n'], rows: [['a', 1], ['b', 22]], width: 30 }),
+    vis({ kind: 'bar', labels: ['x', 'y'], values: [2, -1], title: 'T' }),
+    vis({ kind: 'line', series: [{ name: 's', values: [1, 3, 2] }], labels: ['mon', 'tue', 'wed'], width: 40 }),
+  ];
+  const bad: [unknown, RegExp][] = [
+    [{ kind: 'pie' }, /kind must be table, bar, or line/],
+    [{ kind: 'bar', labels: ['a'], values: [1, 2] }, /same length/],
+    [{ kind: 'bar', labels: ['a'], values: ['1'] }, /values a list of numbers/],
+    [{ kind: 'table', columns: ['a'], rows: Array.from({ length: 201 }, () => ['x']) }, /at most 200 rows/],
+    [{ kind: 'table', columns: Array.from({ length: 51 }, (_, i) => `c${i}`), rows: [] }, /at most 50 columns/],
+    [{ kind: 'line', series: Array.from({ length: 6 }, (_, i) => ({ name: `s${i}`, values: [1] })) }, /at most 5 series/],
+    [{ kind: 'line', series: [{ name: 's', values: Array(2001).fill(1) }] }, /at most 2000 points/],
+    [{ kind: 'line', series: [{ name: 'a', values: [1, 2] }, { name: 'b', values: [1] }] }, /same length/],
+    [{ kind: 'bar', labels: ['a'], values: [1], width: 10 }, /width must be an integer from 20 to 200/],
+    [{ kind: 'bar', labels: ['a'], values: [1], rows: [] }, /unexpected argument "rows"/],
+    [{ kind: 'line', series: [{ name: 's', values: [1] }], labels: ['a', 'b'] }, /one per point/],
+  ];
+  // JSON cannot carry NaN; a raw 1e999 parses to Infinity and reaches chart.ts, which names the field.
+  const infinite = { id: 'inf', name: 'visualize', arguments: '{"kind":"bar","labels":["a"],"values":[1e999]}' };
+  const s = setup([{ tool_calls: [...good, ...bad.map(([a]) => vis(a))] }, { tool_calls: [infinite as any] }, { content: 'STATUS: DONE' }]);
+  assert.equal((await runTurn(s.opts, 'draw')).reason, 'done');
+  const results = s.store.events(s.sessionId).filter((e) => e.type === 'tool/result').map((e) => e.payload);
+  const [table, barChart, lineChart] = results;
+  assert.equal(table.is_error, false);
+  assert.equal(table.content, ['╭───┬────╮', '│ k │  n │', '├───┼────┤', '│ a │  1 │', '│ b │ 22 │', '╰───┴────╯'].join('\n'));
+  assert.ok(barChart.content.split('\n')[0].trim() === 'T' && barChart.content.includes('│') && barChart.content.includes('█'));
+  const lines = lineChart.content.split('\n');
+  assert.deepEqual(lines.slice(-2), ['x: mon … wed', '● s']);
+  assert.ok(lines.every((l: string) => [...l].length <= 40));
+  bad.forEach(([, pattern], i) => {
+    const r = results[3 + i];
+    assert.equal(r.is_error, true, String(pattern));
+    assert.match(r.content, pattern);
+    assert.ok(r.content.length < 200, 'short reason');
+  });
+  assert.deepEqual([results.at(-1).is_error, /values\[0\] must be a finite number/.test(results.at(-1).content)], [true, true]);
+  assert.ok(results.every((r) => r.meta?.approval === undefined), 'visualize never asks for approval');
 });
 
 test('loop: tool errors are data and the loop continues (CT-02, CT-03)', async () => {
@@ -442,7 +532,7 @@ function captureTools(provider: ScriptedProvider) {
   return seen;
 }
 
-test('loop: Research exposes reads, Markdown writes, scripts, web search, and ask_user only', async () => {
+test('loop: Research exposes reads, Markdown writes, scripts, web search, ask_user, and visualize only', async () => {
   const fsCall = (operation: string, path: string, extra: object = {}) => call('file_system', { operation, path, ...extra });
   const write = (path: string, content = 'new') => fsCall('write_file', path, { content });
   const s = setup([
@@ -462,7 +552,7 @@ test('loop: Research exposes reads, Markdown writes, scripts, web search, and as
   try { symlinkSync(join(s.cwd, 'target.ts'), join(s.cwd, 'link.md'), 'file'); } catch { fileLinks = false; }
   const before = readdirSync(s.cwd).sort();
   assert.equal((await runTurn(s.opts, 'research')).reason, 'done');
-  assert.deepEqual(s.store.events(s.sessionId).find((e) => e.type === 'request/header')!.payload.tools, ['file_system', 'run_shell', 'run_node', 'web_search', 'web_fetch', 'ask_user']);
+  assert.deepEqual(s.store.events(s.sessionId).find((e) => e.type === 'request/header')!.payload.tools, ['file_system', 'run_shell', 'run_node', 'web_search', 'web_fetch', 'ask_user', 'visualize']);
   const fsSchema = sent[0].find((t) => t.name === 'file_system');
   assert.deepEqual(fsSchema.parameters.properties.operation.enum, ['read_file', 'list_dir', 'find', 'code_lookup', 'write_file']);
   assert.match(fsSchema.description, /limited to \.md\/\.markdown/);

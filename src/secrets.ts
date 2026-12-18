@@ -204,6 +204,12 @@ export function openSecrets(opts: { cwd?: string; home?: string; protector?: Pro
 let shared: SecretStore | undefined;
 const warned = new Set<string>();
 
+const warnOnce = (name: string, warn?: (message: string) => void) => {
+  if (warned.has(name)) return;
+  warned.add(name);
+  (warn ?? ((m) => process.stderr.write(m + '\n')))(T.keyStoreWarning(name));
+};
+
 /** Non-empty environment variable, then the key store, then fallback. Never writes process.env. A store failure warns once per name. */
 export async function resolveKey(name: string, opts: { fallback?: string; cwd?: string; store?: SecretStore; warn?: (message: string) => void } = {}): Promise<string> {
   const env = process.env[name];
@@ -211,11 +217,24 @@ export async function resolveKey(name: string, opts: { fallback?: string; cwd?: 
   try {
     const value = await (opts.store ?? (shared ??= openSecrets({ cwd: opts.cwd }))).get(name);
     if (value) { addRedaction(value); return value; }
-  } catch {
-    if (!warned.has(name)) {
-      warned.add(name);
-      (opts.warn ?? ((m) => process.stderr.write(m + '\n')))(T.keyStoreWarning(name));
-    }
-  }
+  } catch { warnOnce(name, opts.warn); }
   return opts.fallback ?? '';
+}
+
+/**
+ * Adds every key-store value to the exact-value redaction set, so a stored key never reaches the event log even when this run
+ * never resolves it. names() only reads the file, so with no secrets file the OS protector never starts. A failing entry or
+ * unlock is skipped with the one-time warning; this never throws. The default (shared) store is loaded once per process.
+ */
+let loadedShared: Promise<void> | undefined;
+export function loadRedactions(store?: SecretStore, opts: { cwd?: string; warn?: (message: string) => void } = {}): Promise<void> {
+  const load = async (s: SecretStore) => {
+    let names: string[];
+    try { names = await s.names(); } catch { return; } // unreadable file: resolveKey reports it when a key is actually needed
+    for (const name of names) {
+      try { const value = await s.get(name); if (value) addRedaction(value); } catch { warnOnce(name, opts.warn); }
+    }
+  };
+  if (store) return load(store);
+  return loadedShared ??= load(shared ??= openSecrets({ cwd: opts.cwd }));
 }

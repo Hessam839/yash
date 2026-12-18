@@ -14,8 +14,11 @@ import { startSession } from '../src/loop.ts';
 import { HttpProvider, ScriptedProvider, type ScriptStep } from '../src/provider.ts';
 import { openai } from '../src/openai.ts';
 import { anthropic } from '../src/anthropic.ts';
-import { MIN_COLS, MIN_ROWS, SIDE_WIDTH, bodyRows, chatRows, composer, fit, frame, width, wrap, type View } from '../src/screen.ts';
-import { planSidebar, runTui } from '../src/tui.ts';
+import { table } from '../src/chart.ts';
+import { MIN_COLS, MIN_ROWS, SIDE_WIDTH, THEMES, effectiveLayout, bodyRows, chatRows, composer, composerCursor, fit, frame, mainWidth, planSidebar, width, wrap, type View } from '../src/screen.ts';
+import type { Provider } from '../src/types.ts';
+import { runTui } from '../src/tui.ts';
+import { T } from '../src/text.ts';
 import { endpointIdentity, userModelSettings, type ModelSettings } from '../src/model-settings.ts';
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
@@ -42,6 +45,111 @@ test('screen: every row is exactly the terminal width, at every size and layout'
   assert.match(narrow[1], /^  turns: 1 · tool errors: 1/); // the side panel collapses into one row
   assert.equal(narrow[2], '─'.repeat(60));
   assert.match(frame(VIEW, 30, 8).map(plain)[0], /^terminal too small/);
+});
+
+test('screen: Cockpit falls back to Refresh below 110 columns; Classic is the default layout', () => {
+  assert.equal(effectiveLayout('Cockpit', 109), 'Refresh');
+  assert.equal(effectiveLayout('Cockpit', 110), 'Cockpit');
+  assert.equal(effectiveLayout('Zen', 40), 'Zen');
+  for (const [cols, rows] of [[120, 30], [60, 20]]) assert.deepEqual(frame(VIEW, cols, rows), frame(VIEW, cols, rows, 'Classic', 'Classic'));
+});
+
+test('screen: Refresh draws a header gauge, speaker markers, a tool rail, and a rounded input box', () => {
+  const v: View = { ...VIEW, ctx: 58, status: 'Working', chat: [{ text: 'hello', tone: 'plain', role: 'you' }, ...VIEW.chat] };
+  for (const [cols, rows] of [[100, 24], [70, 20]]) {
+    const lines = frame(v, cols, rows, 'Classic', 'Refresh').map(plain);
+    assert.equal(lines.length, rows, `${cols}x${rows}`);
+    for (const l of lines) assert.equal(width(l), cols, `${cols}x${rows}: "${l}"`);
+    assert.match(lines[0], /◆ YASH/);
+    assert.ok(lines[0].includes('▰▰▰▱▱ 58%'), lines[0]);
+    assert.ok(lines.at(-4)!.startsWith('╭') && lines.at(-4)!.endsWith('╮'));
+    assert.ok(lines.at(-3)!.startsWith('│ ❯ you> '));
+    assert.ok(lines.at(-2)!.startsWith('╰') && lines.at(-2)!.endsWith('╯'));
+    assert.ok(lines.at(-1)!.trimEnd().endsWith('Working'), 'status right-aligned on the hint row');
+    assert.ok(lines.some((l) => l.startsWith('▍ hello')), 'speaker marker');
+    assert.ok(lines.some((l) => l.startsWith('┃ > tool')), 'tool rail');
+    assert.equal(lines.filter((l) => l.includes('▍')).length, 1, 'marker on the first row only');
+  }
+  assert.ok(frame(v, 100, 24, 'Classic', 'Refresh').map(plain)[1].includes('┬'), 'divider above the sidebar');
+  assert.match(frame(v, 70, 20, 'Classic', 'Refresh').map(plain)[1], /turns: 1 · tool errors: 1/, 'narrow: summary row');
+  assert.equal(bodyRows(100, 24, 'Refresh'), bodyRows(100, 24) - 1);
+  // A long input keeps the cursor inside the box.
+  const input = 'you> ' + 'x'.repeat(300);
+  const at = composerCursor('Refresh', input, 70, 20);
+  assert.equal(at.row, 18);
+  assert.ok(at.column > 4 && at.column < 70, String(at.column)); // column 70 is the right border
+  assert.deepEqual(composerCursor('Classic', 'you> hi', 70, 20), { row: 19, column: composer('you> hi', 70).column });
+});
+
+test('screen: Zen centres one chat column with role rows, a small input box, and an optional floating panel', () => {
+  const v: View = { ...VIEW, chat: [{ text: 'hello', tone: 'plain', role: 'you' }, { text: 'b'.repeat(200), tone: 'plain', role: 'yash' }] };
+  const lines = frame(v, 140, 30, 'Classic', 'Zen').map(plain);
+  assert.equal(lines.length, 30);
+  for (const l of lines) assert.equal(width(l), 140, `"${l}"`);
+  assert.equal(mainWidth(140, 'Zen'), 88);
+  const x = (140 - 88) / 2;
+  const hello = lines.find((l) => l.includes('hello'))!;
+  assert.equal(hello.indexOf('hello'), x, 'text starts at the centred column');
+  assert.equal(lines[lines.indexOf(hello) - 1].trim(), 'you', 'role on its own row');
+  assert.ok(lines.some((l) => l.indexOf('b'.repeat(88)) === x), 'wraps at 88 cells');
+  const box = lines.findIndex((l) => l.includes('╭'));
+  assert.ok(box > 0 && lines[box + 1].includes('│ ❯ you> '));
+  assert.ok(lines.every((l, i) => i === box + 1 || !l.includes('│')), 'no sidebar or divider');
+  assert.ok(lines[box].trim().length <= 60);
+  assert.match(lines[0], /◆ YASH/);
+  assert.equal(chatRows(v.chat, 140, 'Zen'), 1 + 1 + 1 + Math.ceil(200 / 88));
+  const at = composerCursor('Zen', 'you> hi', 140, 30);
+  assert.equal(at.row, box + 2, 'middle box row (1-based)');
+  const typed = frame({ ...v, input: 'you> hi' }, 140, 30, 'Classic', 'Zen').map(plain)[at.row - 1];
+  assert.equal(typed[at.column - 1], ' ', 'cursor after the input text');
+  assert.equal(typed.slice(at.column - 8, at.column - 1), 'you> hi');
+  for (const l of frame(v, MIN_COLS, MIN_ROWS, 'Classic', 'Zen').map(plain)) assert.equal(width(l), MIN_COLS, `"${l}"`);
+  const panel = frame({ ...v, panel: true }, 140, 30, 'Classic', 'Zen').at(-1)!;
+  assert.ok(plain(panel).includes('tool errors: 1'), 'floating box shows a sidebar line');
+  assert.ok(!plain(frame(v, 140, 30, 'Classic', 'Zen').at(-1)!).includes('tool errors: 1'));
+});
+
+test('screen: Cockpit draws chat left and a tabbed right pane; below 110 columns it is Refresh', () => {
+  const cockpit = {
+    tab: 'Diff' as const,
+    activity: [{ text: '14:02:11 ✓ read_file a.ts 42ms', tone: 'ok' as const }],
+    diff: [{ text: 'src/a.ts', tone: 'accent' as const }, { text: '+added line', tone: 'plain' as const }, { text: '-removed line', tone: 'plain' as const }],
+    plan: [{ text: 'PLAN 1/2', tone: 'accent' as const }, { text: '[x] 1 first', tone: 'ok' as const }, { text: '[ ] 2 second', tone: 'dim' as const }],
+  };
+  const v: View = { ...VIEW, cockpit, status: 'Working' };
+  const raw = frame(v, 120, 30, 'Classic', 'Cockpit');
+  const lines = raw.map(plain);
+  assert.equal(lines.length, 30);
+  for (const l of lines) assert.equal(width(l), 120, `"${l}"`);
+  assert.match(lines[0], /^ ◆ YASH │ scripted/);
+  assert.ok(lines[0].trimEnd().endsWith('turns: 1 · tool errors: 1'), 'summary right-aligned');
+  for (const t of ['Activity', 'Diff', 'Plan', 'Session']) assert.ok(lines[1].includes(t), t);
+  const left = 120 - Math.floor(120 * 0.45) - 1;
+  assert.equal(lines[1][left], '┬');
+  assert.ok(lines.slice(2, -3).every((l) => l[left] === '│'), 'divider column');
+  assert.ok(raw.some((l) => l.includes(`\x1b[${THEMES.Classic.ok}m+added line`)), 'added line in ok tone');
+  assert.ok(raw.some((l) => l.includes(`\x1b[${THEMES.Classic.error}m-removed line`)), 'removed line in error tone');
+  assert.ok(raw.some((l) => l.includes(`\x1b[3;${left + 1}H`)), 'pane anchored with cursor positioning');
+  assert.ok(lines.at(-1)!.trimEnd().endsWith('Working'));
+  assert.equal(mainWidth(120, 'Cockpit'), left - 2);
+  const activity = frame({ ...v, cockpit: { ...cockpit, tab: 'Activity' } }, 120, 30, 'Classic', 'Cockpit').map(plain);
+  assert.ok(activity.some((l) => l.includes('14:02:11 ✓ read_file a.ts 42ms')));
+  const plan = frame({ ...v, cockpit: { ...cockpit, tab: 'Plan' } }, 120, 30, 'Classic', 'Cockpit').map(plain);
+  assert.ok(plan.some((l) => l.includes('[ ] 2 second')));
+  const session = frame({ ...v, cockpit: { ...cockpit, tab: 'Session' } }, 120, 30, 'Classic', 'Cockpit').map(plain);
+  assert.ok(session.some((l) => l.includes('tool errors: 1')));
+  assert.deepEqual(frame(v, 109, 30, 'Classic', 'Cockpit'), frame(v, 109, 30, 'Classic', 'Refresh'));
+});
+
+test('screen: CJK and emoji chat text keeps every row exactly the terminal width in every layout', () => {
+  assert.equal(width(fit('漢字漢字', 5)), 5);
+  assert.equal(width(fit('漢字漢字', 4)), 4);
+  assert.equal(width(fit('漢', 4)), 4);
+  const chat = [{ text: '東京は日本の首都です。'.repeat(12), tone: 'plain' as const }, { text: 'emoji 😀🎉 '.repeat(20), tone: 'tool' as const }, { text: 'a漢'.repeat(70), tone: 'plain' as const }];
+  for (const layout of ['Classic', 'Refresh', 'Zen', 'Cockpit'] as const) for (const [cols, rows] of [[100, 24], [120, 30], [61, 20]]) {
+    for (const l of frame({ ...VIEW, chat, input: 'you> 漢字😀' }, cols, rows, 'Classic', layout).map(plain)) assert.equal(width(l), cols, `${layout} ${cols}: "${l}"`);
+  }
+  for (const row of wrap('漢'.repeat(9), 5)) assert.ok(width(row) <= 5, row);
 });
 
 test('screen: sidebar column does not depend on terminal Unicode width', () => {
@@ -175,6 +283,169 @@ test('tui: Git sidebar is passive; only a fresh Build approval may run worktree 
     t.keys('\x03');
     await until(() => { if (!t.input.listenerCount('data')) return true; t.keys('\x03'); return false; }, 'Git terminal closed', 600);
     await bounded(done, 'exit after worktree test', 6_000);
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: Markdown tables in replies are boxed for display only; fenced code, escaped pipes, and streaming stay raw', async () => {
+  const TABLE = ['| name | qty | note |', '|:-----|----:|:----:|', '| apple | 3 | `a|b` |', '| kiwi | 12 | x \\| y |'].join('\n');
+  const BOX = ['╭───────┬─────┬───────╮', '│ name  │ qty │ note  │', '├───────┼─────┼───────┤', '│ apple │   3 │ `a|b` │', '│ kiwi  │  12 │ x | y │', '╰───────┴─────┴───────╯'];
+  const FENCED = ['```md', '| a | b |', '|---|---|', '| 1 | 2 |', '```'].join('\n');
+  const replies = [`Results:\n\n${TABLE}\n\nApples lead.\nSTATUS: DONE`, `${FENCED}\nSTATUS: DONE`, `${TABLE}\nSTATUS: DONE`];
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let n = 0;
+  // Streams each reply in small pieces; the third holds after its table until the test releases it.
+  const provider: Provider = {
+    api: 'scripted', model: 'scripted',
+    async complete(_messages, _tools, onDelta) {
+      const content = replies[n++];
+      const cut = n === 3 ? TABLE.length + 1 : content.length; // the held stream ends with the table and its newline
+      for (const part of content.slice(0, cut).match(/.{1,7}/gsu) ?? []) onDelta(part);
+      if (n === 3) await gate;
+      if (cut < content.length) onDelta(content.slice(cut));
+      return { content, tool_calls: [], finish_reason: 'stop', usage: null, attempts: 1, ttft_ms: 0 };
+    },
+  };
+  const s = session([]);
+  const t = terminal(100, 60);
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const done = runTui(t.input, t.output, { ...s.opts, provider });
+  const ends = () => s.store.events(s.opts.sessionId).filter((e) => e.type === 'turn/end').length;
+  try {
+    await until(() => last().includes('Start a conversation'), 'empty chat');
+    t.keys('table\r');
+    await until(() => ends() === 1 && last().includes('Apples lead.'), 'first reply');
+    let frame = last();
+    for (const row of BOX) assert.ok(frame.includes(row), `${row}\n${frame}`);
+    assert.ok(BOX[0].length <= mainWidth(100), 'the box fits the chat column');
+    assert.ok(!frame.includes('|:-----|'), 'the separator row is replaced');
+    const painted = t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'));
+    assert.ok(painted.includes(`\x1b[${THEMES.Classic.accent}m${BOX[1]}`), 'Markdown header in accent');
+    assert.ok(painted.includes(`\x1b[${THEMES.Classic.dim}m${BOX[2]}`), 'Markdown rule in dim');
+    assert.ok(painted.includes(`\x1b[${THEMES.Classic.plain}m${BOX[3]}`), 'Markdown body in plain');
+    // Stored text, and the provider's next context, keep the original Markdown.
+    const stored = s.store.events(s.opts.sessionId).find((e) => e.type === 'assistant/message')!.payload.content;
+    assert.equal(stored, replies[0]);
+
+    t.keys('fenced\r');
+    await until(() => ends() === 2, 'fenced reply');
+    await until(() => last().includes('| 1 | 2 |'), 'fenced table drawn raw');
+    frame = last();
+    assert.ok(frame.includes('|---|---|') && !frame.includes('│ a │ b │'), 'code fences are never converted');
+
+    t.keys('stream\r');
+    await until(() => last().includes('| kiwi | 12 | x \\| y |'), 'table streamed');
+    await new Promise((r) => setTimeout(r, 60)); // several frames while the reply is still open
+    frame = last();
+    assert.ok(frame.includes('| apple | 3 | `a|b` |') && frame.split('╭───────┬─────┬───────╮').length === 2, 'only the first reply is boxed while streaming');
+    release();
+    await until(() => ends() === 3, 'streamed reply finished');
+    await until(() => last().split('╭───────┬─────┬───────╮').length === 3, 'boxed once complete');
+    assert.ok(!last().includes('| apple | 3 |'));
+  } finally {
+    release();
+    t.keys('\x03');
+    await until(() => { if (!t.input.listenerCount('data')) return true; t.keys('\x03'); return false; }, 'terminal closed', 600);
+    await bounded(done, 'exit after markdown table test');
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: a visualize result shows its full table and bar lines in the chat, not a one-line summary', async () => {
+  const vis = (args: unknown) => ({ name: 'visualize', arguments: args });
+  const s = session([
+    { tool_calls: [vis({ kind: 'table', columns: ['fruit', 'qty'], rows: [['apple', 3], ['kiwi', 12]] }), vis({ kind: 'bar', labels: ['up', 'down'], values: [4, -2], width: 30 })] },
+    { content: 'Apples lead.\nSTATUS: DONE' },
+  ]);
+  const t = terminal(120, 40);
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const done = runTui(t.input, t.output, s.opts);
+  try {
+    await until(() => last().includes('Start a conversation'), 'empty chat');
+    t.keys('chart it\r');
+    await until(() => last().includes('Apples lead.'), 'reply after the charts');
+    const frame = last();
+    for (const row of ['╭───────┬─────╮', '│ fruit │ qty │', '│ apple │   3 │', '│ kiwi  │  12 │', '╰───────┴─────╯']) assert.ok(frame.includes(row), `${row}\n${frame}`);
+    // Bar rows: 'up' grows right of the zero axis, 'down' left of it.
+    assert.match(frame, /up +│█+ +4/);
+    assert.match(frame, /down +█+│ +-2/);
+    assert.ok(frame.indexOf('│ fruit │') < frame.indexOf('Apples lead.'));
+    // Per-row tones: accent header, dim rules; the stored result text is the tool's own render.
+    const raw = t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'));
+    assert.ok(raw.includes(`\x1b[${THEMES.Classic.accent}m│ fruit │ qty │`), 'header in accent');
+    assert.ok(raw.includes(`\x1b[${THEMES.Classic.dim}m╭───────┬─────╮`), 'rule in dim');
+    assert.ok(raw.includes(`\x1b[${THEMES.Classic.plain}m│ apple │   3 │`), 'body in plain');
+    const stored = s.store.events(s.opts.sessionId).find((e) => e.type === 'tool/result' && e.payload.name === 'visualize')!.payload.content;
+    assert.equal(stored, table(['fruit', 'qty'], [['apple', 3], ['kiwi', 12]]).join('\n'));
+  } finally {
+    t.keys('\x03');
+    await until(() => { if (!t.input.listenerCount('data')) return true; t.keys('\x03'); return false; }, 'terminal closed', 600);
+    await bounded(done, 'exit after visualize test');
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: a cut-off reply keeps its shown text and adds a dim retry notice', async () => {
+  const s = session([{ content: 'partial answer', finish_reason: 'incomplete' }, { content: 'whole answer\nSTATUS: DONE' }]);
+  const t = terminal();
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const done = runTui(t.input, t.output, { ...s.opts, retryDelayMs: 1 });
+  try {
+    await until(() => last().includes('Start a conversation'), 'empty chat');
+    t.keys('hello\r');
+    await until(() => last().includes('whole answer'), 'retried reply');
+    const frame = last();
+    const notice = frame.indexOf('Reply was cut off (incomplete); retrying 2/3');
+    assert.ok(notice > 0, frame);
+    assert.ok(frame.indexOf('partial answer') > 0 && frame.indexOf('partial answer') < notice, 'partial text stays, notice after it');
+    assert.ok(notice < frame.indexOf('whole answer'));
+  } finally {
+    t.keys('\x03');
+    await until(() => { if (!t.input.listenerCount('data')) return true; t.keys('\x03'); return false; }, 'terminal closed', 600);
+    await bounded(done, 'exit after retry test');
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: /retry continues an interrupted turn after /load, with the earlier tool results; a finished turn has nothing to retry', async () => {
+  const s = session([
+    { tool_calls: [{ name: 'file_system', arguments: { operation: 'read_file', path: 'a.txt' } }] },
+    { error: 'HTTP 500: gateway' },
+    { content: 'continued\nSTATUS: DONE' },
+  ]);
+  writeFileSync(join(s.cwd, 'a.txt'), 'note-in-file');
+  const provider = s.opts.provider as ScriptedProvider;
+  const t = terminal();
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const done = runTui(t.input, t.output, s.opts);
+  try {
+    await until(() => last().includes('Start a conversation'), 'empty chat');
+    t.keys('hello\r');
+    await until(() => last().includes('HTTP 500'), 'interrupted turn');
+    t.keys('/new\r');
+    await until(() => !last().includes('HTTP 500'), 'new session');
+    t.keys('/retry\r');
+    await until(() => last().includes(T.nothingToRetry), 'a new session has nothing to retry');
+    t.keys(`/load ${s.opts.sessionId}\r`);
+    await until(() => last().includes('hello'), 'loaded the interrupted session');
+    t.keys('/retry\r');
+    await until(() => last().includes('continued'), 'retried turn');
+    assert.equal(provider.requests.length, 3);
+    const request = provider.requests[2];
+    assert.ok(request.at(-1)!.role === 'user' && request.at(-1)!.content.endsWith(T.retryPrompt('provider_error')), request.at(-1)!.content);
+    assert.ok(request.some((m) => m.role === 'tool' && m.content.includes('note-in-file')), 'earlier tool result is in the request');
+    t.keys('/retry\r');
+    await until(() => last().includes(T.nothingToRetry), 'nothing to retry');
+    assert.equal(provider.requests.length, 3, 'no request');
+  } finally {
+    t.keys('\x03');
+    await until(() => { if (!t.input.listenerCount('data')) return true; t.keys('\x03'); return false; }, 'terminal closed', 600);
+    await bounded(done, 'exit after /retry test');
     s.store.close();
     rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
   }
@@ -579,7 +850,7 @@ test('tui: mode keys preserve Enter and restricted turns cannot invoke hidden to
   try {
     writeFileSync(join(s.cwd, 'example.txt'), 'original');
     await show('Build');
-    for (const [i, [key, mode]] of [['\x1b[109;5u', 'Plan'], ['\x1d', 'Research'], ['\x1b[109;5u', 'Conversation'], ['\x1d', 'Build']].entries()) {
+    for (const [i, [key, mode]] of [['\x1b[93;5u', 'Plan'], ['\x1d', 'Research'], ['\x1b[93;5u', 'Conversation'], ['\x1d', 'Build']].entries()) {
       t.keys(key);
       await show(mode);
       t.keys('test mode\r');
@@ -587,7 +858,7 @@ test('tui: mode keys preserve Enter and restricted turns cannot invoke hidden to
     }
     assert.deepEqual(events().filter(e => e.type === 'turn/start').map(e => e.payload.mode), ['Plan', 'Research', 'Conversation', 'Build']);
     assert.deepEqual(events().filter(e => e.type === 'request/header' && e.payload.step === 1).map(e => e.payload.tools), [
-      ['file_system', 'ask_user'], ['file_system', 'run_shell', 'run_node', 'web_search', 'web_fetch', 'ask_user'], [], ['load_capabilities', 'ask_user', 'file_system'],
+      ['file_system', 'ask_user', 'visualize'], ['file_system', 'run_shell', 'run_node', 'web_search', 'web_fetch', 'ask_user', 'visualize'], [], ['load_capabilities', 'ask_user', 'visualize', 'file_system'],
     ]);
     assert.deepEqual(events().filter(e => e.type === 'tool/result').map(e => !!e.payload.is_error), [false, true, true, true, true]);
     assert.equal(readFileSync(join(s.cwd, 'example.txt'), 'utf8'), 'original');
@@ -819,7 +1090,7 @@ test('tui: attaches image and text drafts, persists sent files, and encodes both
     writeFileSync(join(s.cwd, 'marked up.JPG'), jpeg);
     writeFileSync(join(s.cwd, 'notes.txt'), 'Reference only.');
     t.keys('/attach "marked up.JPG"\r');
-    t.keys('Describe the marked area\x07');
+    t.keys('Describe the marked area\x1b[13;5u');
     await until(() => s.opts.provider.requests.length === 1, 'queued image prompt');
     t.keys('/attach notes.txt\r');
     t.keys('Review notes\r');
@@ -945,7 +1216,7 @@ test('tui: Research script prompts under /approve allow', async () => {
   try {
     t.keys('/approve allow\r');
     await until(() => plain(t.output.data).includes('allow'), 'approval mode');
-    t.keys('\x1b[109;5u');
+    t.keys('\x1b[109;5u\x1b[93;5u'); // Ctrl+M no longer cycles mode; Ctrl+] does
     t.keys('\x1d');
     await until(() => plain(t.output.data).includes('Mode: Research'), 'Research mode');
     t.keys('script\r');
@@ -1037,7 +1308,7 @@ test('tui: queued prompts run automatically in FIFO order after approval settles
     t.keys('first\rone');
     await until(() => last().includes('working...') && last().includes('you> one'), 'working with draft');
     assert.match(rawFrame(), /\x1b\[28;1H[^\n]*?working\.\.\.[^\n]*?\x1b\[29;1H[^\n]*?you> one/);
-    t.keys('\ntwo\x1b[13;5uthree\x07draft');
+    t.keys('\ntwo\x1b[13;5uthree\x1b[57414;5udraft');
     await until(() => last().includes('3 queued'), 'legacy and enhanced queue keys');
     resolve();
     await until(() => last().includes('(1/2/3)'), 'approval after queueing');
@@ -1047,7 +1318,7 @@ test('tui: queued prompts run automatically in FIFO order after approval settles
     await until(() => ended() === 4, 'queued turns finished without extra input');
     assert.deepEqual(sent(), ['first', 'one', 'two', 'three']);
     await until(() => last().includes('you> draft'), 'unsent draft preserved');
-    t.keys('\x7f'.repeat(5) + 'idle\x07');
+    t.keys('\x07' + '\x7f'.repeat(5) + 'idle\x1b[13;5u'); // Ctrl+G no longer queues the draft
     await until(() => ended() === 5, 'prompt queued while idle finished');
     assert.deepEqual(sent(), ['first', 'one', 'two', 'three', 'idle']);
     assert.equal(existsSync(join(s.cwd, 'no.txt')), false);
@@ -1145,7 +1416,7 @@ test('tui: Ctrl+C cancels a waiting turn and refuses its tool; Ctrl+C when idle 
   ]);
   const t = terminal();
   const done = runTui(t.input, t.output, s.opts);
-  t.keys('go\rlater\x07');
+  t.keys('go\rlater\n');
   await until(() => plain(t.output.data).includes('(1/2/3)'), 'approval prompt');
   t.keys('\x03');
   await until(() => plain(t.output.data).includes('[cancelled'), 'cancelled turn');
@@ -1281,7 +1552,8 @@ test('tui: Tab inserts highlighted commands; Enter runs them and parameter comma
     t.keys('/');
     await until(() => /> \/approve  /.test(last()), 'first command highlighted');
     const names = [...last().matchAll(/(?:> |  )(\/[a-z]+)  /g)].map((match) => match[1]);
-    assert.equal(names.length, 18);
+    assert.equal(names.length, 20);
+    assert.ok(names.includes('/layout'));
     assert.ok(names.includes('/context'));
     assert.deepEqual(names, [...names].sort());
     t.keys('mox');
@@ -1370,7 +1642,7 @@ test('tui: discovers startup model budget and switches models without deleting h
     if (req.method === 'GET') {
       catalog.push(req.url!);
       res.end(JSON.stringify(req.url!.includes('after=')
-        ? { data: [{ id: 'small', context_window: 4608, max_output_tokens: 256 }, { id: 'unknown' }] }
+        ? { data: [{ id: 'small', context_window: 5632, max_output_tokens: 256 }, { id: 'unknown' }] }
         : { data: [{ id: 'big', context_length: 64_000 }], has_more: true, last_id: 'big' }));
       return;
     }
@@ -1445,7 +1717,7 @@ test('tui: discovers startup model budget and switches models without deleting h
     assert.match(requests[1].messages[1].content, /Earlier task completed\.$/);
     assert.equal(requests[1].messages.at(-1)!.content, 'short');
     assert.ok(s.store.events(s.opts.sessionId).some((e) => e.type === 'assistant/message' && e.payload.content === 'STATUS: DONE'));
-    await until(() => last().includes(usage(1, 4608 - 256)), 'fitted request gauge in narrow layout');
+    await until(() => last().includes(usage(1, 5632 - 256)), 'fitted request gauge in narrow layout');
     t.keys('x'.repeat(4096) + '\r');
     await until(() => last().includes('Context [##########] >100%'), 'oversized current turn gauge');
     assert.equal(requests.length, 2);
@@ -1476,5 +1748,193 @@ test('tui: discovers startup model budget and switches models without deleting h
     }, 'terminal closed');
     await done;
     s.store.close();
+  }
+});
+
+test('tui: command menu navigation rewrites only the changed overlay rows and keeps the cursor in the composer', async () => {
+  for (const rowsCount of [30, 12]) {
+    const s = session([]);
+    const t = terminal(100, rowsCount);
+    const done = runTui(t.input, t.output, s.opts);
+    const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+    const pause = () => new Promise((x) => setTimeout(x, 60));
+    const press = async (keys: string) => { const at = t.output.data.length; t.keys(keys); await pause(); return t.output.data.slice(at); };
+    const moves = (chunk: string) => (chunk.match(/\x1b\[\d+;\d+H/g) ?? []).length;
+    const selected = (chunk: string) => plain(chunk).match(/(?<!you)> (\/[\w-]+)  \S/)?.[1]; // menu rows: '> /cmd  summary', not the 'you> ' composer
+    const cursorEnd = `\x1b[${rowsCount - 1};9H\x1b[?25h\x1b[?2026l`;
+    try {
+      await until(() => last().includes('Persona:'), 'first frame');
+      t.keys('/');
+      await until(() => last().includes('Commands |'), 'command menu');
+      await pause();
+      const first = selected(last());
+      let chunk = await press('\x1b[B');
+      assert.doesNotMatch(chunk, /\x1b\[\d+;1H|\x1b\[2K|\x1b\[2J/, 'no frame rows');
+      assert.equal(moves(chunk), 3, 'old row, new row, cursor');
+      assert.ok(chunk.startsWith('\x1b[?2026h\x1b[?25l'), JSON.stringify(chunk));
+      assert.ok(chunk.endsWith(cursorEnd), JSON.stringify(chunk));
+      const second = selected(chunk);
+      assert.ok(second && second !== first, `${first} -> ${second}`);
+      if (rowsCount === 12) {
+        const shown = rowsCount - 6;
+        chunk = await press('\x1b[B'.repeat(shown - 2)); // last visible row
+        assert.equal(moves(chunk), 3);
+        chunk = await press('\x1b[B'); // crosses the edge: window moves by one
+        assert.doesNotMatch(chunk, /\x1b\[\d+;1H/);
+        assert.ok(chunk.endsWith(cursorEnd));
+        assert.ok(!plain(chunk).includes(first! + ' '), 'first command scrolled out');
+        chunk = await press('\x1b[A'); // back inside the window
+        assert.equal(moves(chunk), 3, 'two rows plus cursor');
+      }
+      chunk = await press('h');
+      assert.match(chunk, /\x1b\[1;1H/, 'typing repaints the frame');
+      assert.equal(selected(last()), '/help', 'selection resets to the first match');
+    } finally {
+      t.keys('\x1b');
+      await until(() => { if (!t.input.listenerCount('data')) return true; t.keys('\x03'); return false; }, 'terminal closed', 600);
+      await bounded(done, 'exit after command menu test');
+      s.store.close();
+      rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
+});
+
+test('tui: visualize charts are redrawn at the chat column width; the stored result stays the tool output', async () => {
+  const cols8 = Array.from({ length: 8 }, (_, i) => `column ${i + 1}`);
+  const row = (n: number) => cols8.map((_, j) => j === 7 ? 'a long cell that has many words and must wrap inside its column' : `r${n}c${j + 1} value`);
+  const wide: { kind: string; columns: string[]; rows: string[][]; width?: number } = { kind: 'table', columns: cols8, rows: [row(1), row(2)] };
+  const cases: { layout: 'Classic' | 'Zen'; cols: number; args: typeof wide }[] = [
+    { layout: 'Classic', cols: 100, args: wide },
+    { layout: 'Classic', cols: 100, args: { ...wide, width: 200 } },
+    { layout: 'Zen', cols: 140, args: { ...wide, width: 200 } },
+  ];
+  for (const { layout, cols, args } of cases) {
+    const s = session([{ tool_calls: [{ name: 'visualize', arguments: args }] }, { content: 'Done.\nSTATUS: DONE' }]);
+    s.store.setLayout(layout);
+    const t = terminal(cols, 60);
+    const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+    const done = runTui(t.input, t.output, s.opts);
+    try {
+      await until(() => last().includes('Start a conversation'), 'empty chat');
+      t.keys('chart\r');
+      await until(() => last().includes('Done.'), 'reply');
+      const column = mainWidth(cols, layout);
+      const expected = table(cols8, args.rows, { width: Math.min(args.width ?? Infinity, column) });
+      // Frame rows are written at '\x1b[<row>;1H', not separated by newlines.
+      const rows = t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')).split(/\x1b\[\d+;1H/).map(plain);
+      // Every table line is one chat row: found whole, in order, and no wider than the column.
+      let at = -1;
+      for (const l of expected) {
+        assert.ok(width(l) <= column, `${layout} ${cols}: ${l}`);
+        const next = rows.findIndex((r, i) => i > at && r.includes(l));
+        assert.ok(next === at + 1 || at < 0, `${layout} ${cols}: line not on the next row: ${l}`);
+        at = next;
+      }
+      assert.equal(width(expected[0]), column, 'drawn at the column width');
+      assert.ok(!expected.slice(3).join('\n').includes('…') && expected.length > 7, 'the long body cell wraps (headers may be cut)');
+      const stored = s.store.events(s.opts.sessionId).find((e) => e.type === 'tool/result')!.payload.content;
+      assert.equal(stored, table(cols8, args.rows, { width: args.width }).join('\n'), 'stored result is the tool output');
+    } finally {
+      t.keys('\x03');
+      await until(() => { if (!t.input.listenerCount('data')) return true; t.keys('\x03'); return false; }, 'terminal closed', 600);
+      await bounded(done, 'exit after chart width test');
+      s.store.close();
+      rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
+});
+
+test('tui: /layout picker previews and saves, /layout <name> and Ctrl+T switch layouts, Cockpit tabs and resize fallback', async () => {
+  const s = session([
+    { tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: 'guard.txt', content: 'x' } }] },
+    { content: 'STATUS: BLOCKED refused' },
+    { tool_calls: [{ name: 'load_capabilities', arguments: { capabilities: ['edit_file'] } }] },
+    { tool_calls: [{ name: 'file_system', arguments: { operation: 'edit_file', path: 'a.txt', old_text: 'old value', new_text: 'new value' } }] },
+    { content: 'Edited.\nSTATUS: DONE' },
+  ]);
+  writeFileSync(join(s.cwd, 'a.txt'), 'old value\n');
+  const pause = () => new Promise((x) => setTimeout(x, 60));
+  const open = (cols = 100) => {
+    const t = terminal(cols, 30);
+    const done = runTui(t.input, t.output, s.opts);
+    const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h') + '\x1b[?2026h'.length));
+    const close = async () => {
+      await until(() => { if (!t.input.listenerCount('data')) return true; t.keys('\x1b\x03'); return false; }, 'terminal closed', 600);
+      await bounded(done, 'exit after layout test');
+    };
+    return { t, last, close };
+  };
+  let r = open();
+  try {
+    await until(() => r.last().includes('Persona:'), 'first frame');
+    assert.ok(r.last().startsWith('  YASH  '), 'Classic by default');
+    r.t.keys('/layout\r');
+    await until(() => r.last().includes('Layouts | Enter apply | Esc back'), 'layout picker');
+    assert.match(r.last(), /> \* Classic/);
+    r.t.keys('\x1b[B');
+    await until(() => r.last().startsWith(' ◆ YASH '), 'Refresh preview');
+    r.t.keys('\x1b');
+    await until(() => r.last().startsWith('  YASH  '), 'Esc restores Classic');
+    assert.equal(s.store.layout(), undefined, 'previews never write');
+    r.t.keys('/layout\r');
+    await until(() => r.last().includes('Layouts |'), 'picker again');
+    r.t.keys('\x1b[B');
+    await pause();
+    r.t.keys('\r');
+    await until(() => s.store.layout() === 'Refresh', 'Enter saves Refresh');
+  } finally { await r.close(); }
+
+  r = open();
+  try {
+    await until(() => r.last().startsWith(' ◆ YASH '), 'new TUI starts in Refresh');
+    r.t.keys('/layout zen\r');
+    await until(() => s.store.layout() === 'Zen', '/layout zen');
+    r.t.keys('/layout nope\r');
+    await until(() => r.last().includes('Unknown layout. Use one of: Classic, Refresh, Zen, Cockpit.'), 'unknown layout');
+    assert.equal(s.store.layout(), 'Zen');
+    r.t.keys('/layout classic\r');
+    await until(() => s.store.layout() === 'Classic', 'back to Classic');
+    r.t.keys('\x14');
+    await until(() => s.store.layout() === 'Refresh', 'Ctrl+T once');
+    r.t.keys('\x1b[116;5u');
+    await until(() => s.store.layout() === 'Zen', 'Ctrl+T twice (enhanced key)');
+    r.t.keys('\x02');
+    await until(() => r.last().includes('ACTIVITY'), 'Ctrl+B shows the Zen panel');
+    r.t.keys('\x02');
+    await until(() => !r.last().includes('ACTIVITY'), 'Ctrl+B hides it');
+    r.t.keys('go\r');
+    await until(() => r.last().includes('(1/2/3)'), 'approval keeps the turn busy');
+    r.t.keys('\x14');
+    await pause();
+    assert.equal(s.store.layout(), 'Zen', 'Ctrl+T ignored while busy');
+    r.t.keys('n');
+    await until(() => r.last().includes('blocked'), 'turn ended');
+  } finally { await r.close(); }
+
+  s.store.setLayout('Cockpit');
+  r = open(120);
+  try {
+    await until(() => r.last().startsWith(' ◆ YASH │') && r.last().includes('Activity'), 'Cockpit frame');
+    r.t.keys('/approve allow\r');
+    await until(() => r.last().includes('Approval mode: allow'), 'allow');
+    r.t.keys('edit it\r');
+    await until(() => r.last().includes('Edited.'), 'edit turn');
+    assert.match(r.last(), /Ctrl\+T layout/, 'hint mentions the layout key');
+    await until(() => /✓ file_system a\.txt \d+(ms|\.\ds)/.test(r.last()), 'activity line');
+    r.t.keys('\t');
+    await until(() => r.last().includes('+new value'), 'Tab switches to Diff');
+    assert.ok(r.last().includes('-old value'));
+    r.t.keys('\x1bOR');
+    await until(() => !r.last().includes('+new value'), 'F3 selects Plan');
+    r.t.keys('\x1b[12~');
+    await until(() => r.last().includes('+new value'), 'F2 selects Diff');
+    r.t.output.columns = 100;
+    r.t.output.emit('resize');
+    await until(() => r.last().startsWith(' ◆ YASH  ') && !r.last().includes('+new value'), 'narrow Cockpit renders Refresh');
+    assert.equal(s.store.layout(), 'Cockpit', 'resize keeps the saved layout');
+  } finally {
+    await r.close();
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
   }
 });

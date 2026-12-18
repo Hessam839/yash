@@ -2,6 +2,19 @@
 
 // Control and bidi-override characters become visible \uXXXX so approval text cannot be disguised.
 // Tab, newline and ZWNJ (U+200C) are kept. C1 controls (U+0080-U+009F) include the 8-bit CSI and OSC.
+// Terminal cells per code point: marks and joiners take none; East Asian Wide/Fullwidth and pictographic emoji take two.
+// ponytail: fixed ranges, not the full Unicode EastAsianWidth table; emoji below U+1F000 (for example ☀) count one.
+const ZERO_CELL = /^[\p{M}\u200b-\u200f\u2066-\u2069]$/u;
+const PICTOGRAPHIC = /^\p{Extended_Pictographic}$/u;
+const WIDE = [[0x1100, 0x115f], [0x2e80, 0x303e], [0x3041, 0xa4cf], [0xac00, 0xd7a3], [0xf900, 0xfaff], [0xfe30, 0xfe4f],
+  [0xff00, 0xff60], [0xffe0, 0xffe6], [0x20000, 0x3fffd]];
+export const charCells = (c: string) => {
+  if (ZERO_CELL.test(c)) return 0;
+  const cp = c.codePointAt(0)!;
+  return WIDE.some(([lo, hi]) => cp >= lo && cp <= hi) || (cp >= 0x1f000 && PICTOGRAPHIC.test(c)) ? 2 : 1;
+};
+export const cellWidth = (s: string) => { let n = 0; for (const c of s) n += charCells(c); return n; };
+
 export const visible = (s: string) =>
   s.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
 
@@ -51,7 +64,8 @@ export const REASONS: Record<string, string> = {
 export const METRIC_LABELS: Record<string, string> = {
   turns: 'turns', steps: 'steps (model requests)', tool_calls: 'tool calls', tool_errors: 'tool errors',
   approvals_denied: 'approvals denied', unknown_effects: 'unknown effects', discarded_replies: 'discarded replies',
-  prompt_tokens: 'input tokens', completion_tokens: 'output tokens', usage_missing: 'steps w/o usage', retries: 'retries',
+  prompt_tokens: 'input tokens', completion_tokens: 'output tokens',
+  cache_read_tokens: 'cache read tokens', cache_write_tokens: 'cache write tokens', usage_missing: 'steps w/o usage', retries: 'retries',
   max_request_chars: 'largest request (chars)', model_ms: 'model time (ms)', tool_ms: 'tool time (ms)',
   turn_ms: 'total turn time (ms)', avg_ttft_ms: 'mean time to first token (ms)',
 };
@@ -69,6 +83,7 @@ export const T = {
        yash run --autopilot --yes --plan-sha256 hex   run saved PLAN.json only if its bytes match
        yash run --autopilot --yes "app idea"   plan, build, and verify in order
        yash keys set NAME | list | remove NAME   manage the encrypted key store (values via hidden input or stdin)
+       yash add-provider           add a provider to the config, key to the key store (prompts; or piped answers)
 options: --yes  --plan-sha256 hex  --json  --session id  --cwd dir  --config file  --db path  --script file  --max-steps n  --help`,
   autopilotUsage: 'error: --autopilot requires run and explicit --yes, with at most one idea and without --session. --plan-sha256 takes 64 hex digits and only applies to a saved plan (no idea).',
   autopilotHashMismatch: 'PLAN.json does not match --plan-sha256; nothing was run.',
@@ -96,8 +111,31 @@ options: --yes  --plan-sha256 hex  --json  --session id  --cwd dir  --config fil
   keyStoreWarning: (name: string) => `warning: could not read ${name} from the key store; treating it as missing. Run 'yash keys set ${name}' or set the environment variable.`,
   keysUsage: 'usage: yash keys set NAME | yash keys list | yash keys remove NAME\nValues are never accepted as arguments: type them at the hidden prompt or pipe them on stdin.',
   keyPrompt: (name: string) => `Value for ${name} (input hidden): `,
+  addProviderUsage: 'usage: yash add-provider [--config file]   (answers are asked interactively, or read from stdin one per line)',
+  addProviderNoInput: 'error: input ended before every answer was given; nothing was saved.',
+  addProviderId: 'Provider ID (lowercase letters, digits, - or _): ',
+  addProviderBadId: 'error: invalid provider ID; use 1-32 lowercase letters, digits, - or _, starting with a letter or digit. Nothing was saved.',
+  addProviderReplace: (id: string) => `Provider "${id}" exists. Replace it? (y/N) `,
+  addProviderNotReplaced: (id: string) => `Provider "${id}" was not replaced; nothing was saved.`,
+  addProviderYesNo: 'error: answer y or n. Nothing was saved.',
+  addProviderName: (id: string) => `Display name [${id}]: `,
+  addProviderBadName: 'error: invalid display name; use at most 80 printable characters. Nothing was saved.',
+  addProviderApi: 'API type, openai or anthropic [openai]: ',
+  addProviderBadApi: 'error: invalid API type; expected openai or anthropic. Nothing was saved.',
+  addProviderUrl: 'API base URL, including /v1 (for example https://api.example.com/v1): ',
+  addProviderBadUrl: 'error: invalid base URL; use http or https with a host and no credentials, query, or fragment. Nothing was saved.',
+  addProviderModel: 'Model ID (empty: choose later with /model): ',
+  addProviderBadModel: 'error: invalid model ID; no spaces or control characters, at most 200 characters. Nothing was saved.',
+  addProviderDefault: (yes: boolean) => `Make it the default provider? (${yes ? 'Y/n' : 'y/N'}) `,
+  addProviderSaved: (id: string, path: string, key: string) => `Saved provider ${id} to ${path}${key ? `; API key stored as ${key}` : '; no API key stored'}.`,
+  addProviderProbeOk: (n: number) => `connection OK (${n} models)`,
+  addProviderProbeFailed: (why: string) => `warning: connection check failed (${why}). The provider is saved; check the URL and key.`,
   keySaved: (name: string) => `Saved ${name} in the key store.`,
   keyRemoved: (name: string) => `Removed ${name} from the key store.`,
+  retryPrompt: (reason: string) => `The previous reply was interrupted (${reason}). Continue the same task from where it stopped. Tool results above already happened; do not repeat finished steps. Inspect state first if a step may have run.`,
+  nothingToRetry: 'Nothing to retry: the last turn was not interrupted.',
+  turnRetry: (reason: string, attempt: number, max: number) => `Reply was cut off (${reason}); retrying ${attempt}/${max}`,
+  registrationSkipped: (name: string, reason: string) => `${name} is not available this turn: ${reason}.`,
   keyMissing: (name: string) => `error: ${name} is not in the key store.`,
   keyCancelled: 'Cancelled; nothing was saved.',
   configUnreadable: (path: string, why: string) => `error: cannot read config file "${path}": ${why}`,
@@ -139,6 +177,9 @@ options: --yes  --plan-sha256 hex  --json  --session id  --cwd dir  --config fil
   personaSaveFailed: 'Could not save persona. Previous persona kept.',
   modelSaveFailed: 'Could not save model choice. It applies now but will not be restored.',
   themeSaveFailed: 'Could not save theme. Previous theme kept.',
+  layoutSaveFailed: 'Could not save layout. It applies now but will not be restored.',
+  layoutTitle: 'Layouts | Enter apply | Esc back',
+  unknownLayout: (names: readonly string[]) => `Unknown layout. Use one of: ${names.join(', ')}.`,
   memoryApproval: (tool: string, args: Record<string, unknown>) => {
     const action = tool === 'update_memory' ? 'Save this memory note?' : `${args.operation === 'clear' ? 'Clear' : 'Replace'} the entire ${args.scope} ${args.kind} document?`;
     return `${action}\n${JSON.stringify(args, null, 2)}\n1 Allow once | 2 Deny`;
@@ -175,8 +216,8 @@ options: --yes  --plan-sha256 hex  --json  --session id  --cwd dir  --config fil
   contextTrimmed: 'Context trimmed for this request.',
   contextGauge: (bar: string, percent: string) => `Context [${bar}] ${percent}`,
   tuiMode: (mode: Mode | 'Autopilot') => `Mode: ${mode} | `,
-  tuiHint: 'Ctrl+Enter/Ctrl+G queue | ↑/↓ prompts | PgUp/PgDn chat | /commands | Ctrl+P persona | Ctrl+M/Ctrl+] mode',
-  tuiBusyHint: 'Ctrl+Enter/Ctrl+G queue | Ctrl+C cancel | PgUp/PgDn chat',
+  tuiHint: 'Ctrl+Enter queue | ↑/↓ prompts | PgUp/PgDn chat | Ctrl+T layout | /commands | Ctrl+P persona | Ctrl+] mode',
+  tuiBusyHint: 'Ctrl+Enter queue | Ctrl+C cancel | PgUp/PgDn chat',
   tuiQueued: (count: number, idle: boolean) => `${count} queued${idle ? ' (Ctrl+Y load next)' : ''} | `,
   tuiQueueCommands: 'Only prompts can be queued. Use Enter for commands.',
   tuiScrolled: (below: number) => `${below} lines below | End latest`,

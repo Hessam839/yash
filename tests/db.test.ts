@@ -18,6 +18,35 @@ test('db: saved conversation excludes telemetry retained by metrics', () => {
 
 import { sessionMetrics } from '../src/metrics.ts';
 
+test('db: the layout preference survives a reopen', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'yash-layout-')), 'yash.db');
+  let store = new Store(path);
+  try {
+    assert.equal(store.layout(), undefined);
+    store.setLayout('Zen');
+    store.setLayout('Cockpit');
+  } finally { store.close(); }
+  store = new Store(path);
+  try { assert.equal(store.layout(), 'Cockpit'); } finally { store.close(); }
+});
+
+test('db: cache token totals sum reported values, count discarded attempts, and are null when never reported', () => {
+  const store = new Store(':memory:');
+  try {
+    store.createSession('c', 'm', '/w');
+    store.append('c', 'assistant/message', { content: 'a', usage: { prompt_tokens: 100, completion_tokens: 1, cache_read_tokens: 80, cache_write_tokens: 15 } });
+    store.append('c', 'assistant/attempt', { content: 'b', usage: { prompt_tokens: 100, completion_tokens: 1, cache_read_tokens: 95 } });
+    store.append('c', 'assistant/message', { content: 'c', usage: null });
+    const m = sessionMetrics(store, 'c') as Record<string, unknown>;
+    assert.deepEqual([m.prompt_tokens, m.cache_read_tokens, m.cache_write_tokens, m.usage_missing], [200, 175, 15, 1]);
+
+    store.createSession('o', 'm', '/w'); // an OpenAI-wire session never reports cache fields
+    store.append('o', 'assistant/message', { content: 'a', usage: { prompt_tokens: 9, completion_tokens: 1 } });
+    const o = sessionMetrics(store, 'o') as Record<string, unknown>;
+    assert.deepEqual([o.prompt_tokens, o.cache_read_tokens, o.cache_write_tokens], [9, null, null]);
+  } finally { store.close(); }
+});
+
 test('db: latest matching plan run, session boundary, and existing index', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'yash-progress-')), 'events.db');
   const store = new Store(path);

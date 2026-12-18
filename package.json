@@ -1,10 +1,14 @@
 {
   "name": "yash",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24" },
-  "bin": { "yash": "src/cli.ts" },
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "yash": "src/cli.ts"
+  },
   "scripts": {
     "yash": "node src/cli.ts",
     "yash:node": "node src/cli.ts",
@@ -12,7 +16,8 @@
     "build:windows": "node scripts/build-windows.ts",
     "test": "node --test --import ./tests/isolate-home.ts",
     "test:node": "node --test --import ./tests/isolate-home.ts",
-    "test:bun": "bun test --preload ./tests/isolate-home.ts",
+    "test:bun": "bun test --timeout 30000 --preload ./tests/isolate-home.ts",
+    "bench": "node scripts/research/bench.ts",
     "smoke": "node scripts/smoke.ts",
     "smoke:node": "node scripts/smoke.ts",
     "smoke:bun": "bun scripts/smoke.ts",

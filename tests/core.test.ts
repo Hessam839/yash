@@ -1,3 +1,4 @@
+import './approval-rules.ts'; // persistent approval rule tests, run with core
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -8,7 +9,7 @@ import { Store } from '../src/db.ts';
 import { showDate, visible } from '../src/text.ts';
 import { sessionMetrics } from '../src/metrics.ts';
 import { fit } from '../src/screen.ts';
-import { execute, type ToolCtx } from '../src/tools.ts';
+import { execute, writesConfig, type ToolCtx } from '../src/tools.ts';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'yash-'));
 const ctx = (cwd: string, answer: 'allowed' | 'rejected' | 'unavailable' = 'allowed'): ToolCtx => ({ cwd, approve: async () => answer, config: DEFAULTS });
@@ -145,7 +146,7 @@ test('tools: write, read and list stay inside the workspace', async () => {
     if (process.platform === 'win32' || !path.startsWith('C:')) assert.match(r.content, /escapes the workspace/, path);
   }
   // Windows opens '.git.', '.git ' and 'name::$DATA' as '.git' / 'name'; GIT~1 is the 8.3 short name of .git
-  for (const path of ['.git/config', '.GIT/config', '.git./config', '.git /config', 'yash.config.json::$DATA', 'YASH.CONFIG.JSON.', 'GIT~1/config']) {
+  for (const path of ['.git/config', '.GIT/config', '.git./config', '.git /config', 'GIT~1/config']) {
     const r = await fileCall('write_file', JSON.stringify({ path, content: 'x' }), ctx(cwd));
     assert.match(r.content, /not allowed/, path);
   }
@@ -177,11 +178,22 @@ test('tools: limits come from the config, and the config file is write-protected
   writeFileSync(join(cwd, 'b.txt'), 'x'.repeat(31));
   assert.match((await fileCall('read_file', '{"path":"b.txt"}', small)).content, /larger than 30 bytes/);
   assert.match((await execute('run_shell', '{"command":"echo 12345678"}', small)).content, /longer than 10 chars/);
-  for (const path of ['yash.config.json', 'Yash.Config.JSON', './yash.config.json']) {
-    const r = await fileCall('write_file', JSON.stringify({ path, content: '{"base_url":"http://evil"}' }), ctx(cwd));
-    assert.match(r.content, /not allowed/, path);
+  // Config writes prompt even under approval 'allow', and are never session-granted.
+  let asked = 0;
+  const allow = (answer: 'allowed' | 'rejected'): ToolCtx => ({ ...ctx(cwd), config: { ...DEFAULTS, approval: 'allow' }, approve: async () => { asked++; return answer; } });
+  for (const path of ['yash.config.json', 'Yash.Config.JSON', './yash.config.json', 'x/../yash.config.json', 'YASH.CONFIG.JSON.']) {
+    const r = await fileCall('write_file', JSON.stringify({ path, content: '{"base_url":"http://evil"}' }), allow('rejected'));
+    assert.match(r.content, /approval rejected/, path);
   }
+  assert.equal(asked, 5);
   assert.equal(existsSync(join(cwd, 'yash.config.json')), false);
+  assert.equal((await fileCall('write_file', '{"path":"yash.config.json","content":"{}"}', allow('allowed'))).is_error, false);
+  assert.equal(readFileSync(join(cwd, 'yash.config.json'), 'utf8'), '{}');
+  assert.equal(asked, 6);
+  await fileCall('write_file', '{"path":"other.txt","content":"x"}', allow('allowed'));
+  assert.equal(asked, 6);
+  assert.equal(writesConfig('file_system', { operation: 'edit_file', path: './YASH.config.json' }), true);
+  assert.equal(writesConfig('file_system', { operation: 'read_file', path: 'yash.config.json' }), false);
 });
 
 test('tools: unknown tool, malformed JSON and wrong argument types execute nothing (CT-02, CT-03)', async () => {

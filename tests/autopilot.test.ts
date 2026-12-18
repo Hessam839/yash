@@ -9,6 +9,7 @@ import { DEFAULTS } from '../src/config.ts';
 import { Store } from '../src/db.ts';
 import { startSession } from '../src/loop.ts';
 import { ScriptedProvider, type ScriptStep } from '../src/provider.ts';
+import { T } from '../src/text.ts';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 const DONE: ScriptStep = { content: 'STATUS: DONE' };
@@ -85,4 +86,25 @@ test('autopilot: a failed task stays doing; an edit during the run is never over
       assert.deepEqual([result.reason, provider.requests.length], ['invalid_plan', 0], String(bad));
     } finally { w.close(); }
   }
+});
+
+test('autopilot: a builder turn cut by a provider error gets one continuation turn; a second failure stops with the task doing', async () => {
+  const plan = { brief: 'b', final_check: reads('b.txt'), tasks: [{ goal: 'build b', acceptance: 'a', check: reads('b.txt') }] };
+  const recovered = workspace(plan);
+  try {
+    const { result, provider, events } = await recovered.run([{ error: 'HTTP 500: gateway' }, write('b.txt'), DONE]);
+    assert.deepEqual([result.reason, result.completed_tasks], ['done', 1]);
+    assert.deepEqual(events.filter((e) => e.type === 'autopilot/task').map((e) => e.payload.status), ['started', 'retry', 'done']);
+    assert.equal(events.find((e) => e.type === 'autopilot/task' && e.payload.status === 'retry')!.payload.reason, 'provider_error');
+    assert.ok(provider.requests[1].at(-1)!.content.endsWith(T.retryPrompt('provider_error')), 'the continuation prompt');
+    assert.equal(JSON.parse(recovered.file()).tasks[0].status, 'done');
+  } finally { recovered.close(); }
+
+  const failed = workspace(plan);
+  try {
+    const { result, provider, events } = await failed.run([{ error: 'HTTP 500: gateway' }, { error: 'HTTP 500: again' }, write('b.txt'), DONE]);
+    assert.deepEqual([result.reason, result.completed_tasks, provider.requests.length], ['provider_error', 0, 2]);
+    assert.equal(events.filter((e) => e.type === 'autopilot/task' && e.payload.status === 'retry').length, 1, 'only one continuation');
+    assert.equal(JSON.parse(failed.file()).tasks[0].status, 'doing', 'a rerun resumes this task');
+  } finally { failed.close(); }
 });

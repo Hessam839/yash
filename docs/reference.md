@@ -9,6 +9,7 @@ yash                                   گفتگو در پوشهٔ جاری (= ya
 yash "متن"                             یک کار (= yash run "متن")
 yash sessions | log [نشست] | metrics [نشست] | config
 yash keys set NAME | list | remove NAME
+yash add-provider [--config فایل]
      [--session شناسه] [--json] [--yes] [--script فایل]
      [--config فایل] [--db مسیر] [--cwd پوشه] [--max-steps عدد] [--help]
 ```
@@ -26,35 +27,48 @@ yash keys set NAME | list | remove NAME
 | `keys set NAME` | مقدار کلید را از ورودی پنهان ترمینال (بدون echo) یا stdin تا اولین newline می‌خواند و رمزشده ذخیره می‌کند. مقدار به‌صورت آرگومان رد می‌شود |
 | `keys list` | فقط نام کلیدهای ذخیره‌شده را چاپ می‌کند |
 | `keys remove NAME` | کلید را حذف می‌کند؛ نبودن کلید خطا با کد ۱ است |
+| `add-provider` | adds a provider to the trusted config and its key to the key store (see below) |
+
+### Provider setup (`yash add-provider`)
+
+Prompts go to stderr, in this order:
+
+1. **Provider ID**: `^[a-z0-9][a-z0-9_-]{0,31}$`.
+2. **If the ID exists**: confirmation to replace it (`y/N`).
+3. **Display name**: defaults to the ID.
+4. **API type**: `openai` or `anthropic`; defaults to `openai`.
+5. **Base URL**: http or https, with a host and no credentials, query, or fragment. A trailing slash is trimmed.
+6. **Model**: optional; empty lets `/model` pick from the catalog.
+7. **API key**: hidden on a terminal; empty is allowed for keyless local servers.
+8. **Default provider?**: `y/N`; the default is yes when the file had no provider yet.
+
+- **Bad answers:** on a terminal, an invalid answer is asked again.
+- **Piped stdin:** answers come one per line in the same order, including the replace answer when the ID exists. An invalid answer or missing line exits 1, and nothing is saved. Example: `printf '%s\n' myprov "My Provider" anthropic https://api.example.com/v1 claude-x "$KEY" y | yash add-provider`.
+- **Where the config goes:** the target is `--config` when given, otherwise the `yash.config.json` next to the harness, never the workspace. A missing file is created.
+- **Where the key goes:**
+  - It's stored in the key store (`yash keys`) as the ID uppercased with `-` as `_`, plus `_API_KEY`; `router-9` becomes `ROUTER_9_API_KEY`. An ID starting with a digit gets a leading `_`.
+  - That name becomes the profile's `api_key_env`. An empty key stores nothing and writes `"api_key_env": ""`.
+  - The key never appears in the config, argv, stdout, or error messages.
+- **Version 1 or empty files:** these are converted to version 2.
+  - The top-level `provider_name`, `api`, `base_url`, and `model` become profile `default` with `api_key_env` `YASH_API_KEY`.
+  - The `lm_studio_*` settings become profile `lmstudio`, so nothing is lost. They're dropped only when the new provider's ID is `lmstudio`.
+  - Every other key is kept unchanged.
+- **Atomic write:**
+  1. The merged file is written to a temp file opened with `wx`.
+  2. It must pass the same validation as a normal start.
+  3. The key is stored.
+  4. The temp file is renamed over the target.
+
+  On any failure before the rename, the old file is untouched.
+- **Connection probe:** after saving, it prints the config path and key name, then requests `{base_url}/models` with the matching wire's headers (`x-api-key` for anthropic, `Authorization: Bearer` for openai) and a 10-second timeout.
+  - It prints `connection OK (N models)` on success.
+  - Otherwise it prints a one-line warning with the HTTP status only.
+  - A failed probe still exits 0, since the provider is saved.
 
 ### Key store (`yash keys`)
 
 - `yash keys` keys are stored under their environment-variable names (`YASH_API_KEY`, each `api_key_env`, `LM_STUDIO_API_KEY`), so existing config keeps working.
-- Names match `^[A-Za-z_][A-Za-z0-9_]{0,63}# مرجع YASH
-
-این سند قرارداد بیرونی هارنس است: فرمان‌ها، کانفیگ، ابزارها، شمای لاگ و متریک‌ها.
-
-## خط فرمان
-
-```text
-yash                                   گفتگو در پوشهٔ جاری (= yash chat)
-yash "متن"                             یک کار (= yash run "متن")
-yash sessions | log [نشست] | metrics [نشست] | config
-yash keys set NAME | list | remove NAME
-     [--session شناسه] [--json] [--yes] [--script فایل]
-     [--config فایل] [--db مسیر] [--cwd پوشه] [--max-steps عدد] [--help]
-```
-
-`yash` از نصب‌کنندهٔ [Windows x64](https://github.com/Hessam839/yash/releases) یا با `npm link` از سورس در دسترس است. بدون نصب، `node src/cli.ts` همان فرمان است. اگر متن یک کار دقیقاً نام یک فرمان باشد (مثل `sessions`)، `yash run "sessions"` لازم است. `log` و `metrics` بدون شناسه آخرین نشست همین پوشه را نشان می‌دهند.
-
-| فرمان | کار |
-|---|---|
-| `run "متن"` | یک نوبت اجرا می‌کند و خارج می‌شود |
-| `chat` | گفتگوی تعاملی؛ خروج با `/exit`. در ترمینال واقعی تمام‌صفحه است: پنل راست متریک زنده، تأیید درون گفتگو، Ctrl+C لغو نوبت یا خروج در حالت بیکار، Ctrl+D خروج. اسکرول گفتگو: چرخ ماوس و فلش‌های بالا/پایین (۳ خط)، PgUp/PgDn (یک صفحه)، Home/End (اول و آخر). وقتی بالا رفته‌اید خروجی تازه نما را جابه‌جا نمی‌کند؛ End یا رسیدن به پایین دوباره دنبال خروجی می‌رود. با pipe، بدون TTY یا با `--json` خطی است |
-| `sessions` | فهرست نشست‌ها |
-| `log <نشست>` | رویدادهای یک نشست |
-| `metrics <نشست>` | متریک‌های یک نشست |
-. Values are 1–8192 bytes with no CR, LF, or NUL.
+- Names match `^[A-Za-z_][A-Za-z0-9_]{0,63}$`. Values are 1–8192 bytes with no CR, LF, or NUL.
 - File: `<home>/.yash/secrets.json` (mode 0600, written atomically). It is never in the workspace and is not configurable. The location is rejected when `.yash` is a symlink, not a directory, or inside the workspace.
 - Format: `{"version":1,"backend":"dpapi"|"keychain"|"secret-service","master":<DPAPI blob or null>,"entries":{NAME:{"iv","tag","data"}}}`. Each entry is AES-256-GCM with a fresh 12-byte IV and the name as additional authenticated data, so edited or swapped entries fail authentication.
 - OS backends for the 32-byte master key: Windows DPAPI (CurrentUser, via `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`); macOS login Keychain (`/usr/bin/security`, service `yash`, account `master-key`); Linux Secret Service (`secret-tool`, same attributes). The key passes only on stdin/stdout, never argv or environment.
@@ -89,6 +103,47 @@ yash run --autopilot --yes "Build a local expense tracker" --max-steps 200
 - `/log` خلاصهٔ آخرین نوبت نشست جاری را نشان می‌دهد؛ `/log <session-id>` نشست مشخص را خلاصه می‌کند، مشروط بر اینکه در همین پوشهٔ کاری باشد. نشست ناموجود یا متعلق به پوشه‌ای دیگر یافت نمی‌شود.
 - فرمان ناشناخته پیام راهنما می‌دهد و به مدل فرستاده نمی‌شود. برای فرستادن متنی که با `/` شروع می‌شود به مدل، آن را با `//` آغاز کنید؛ یک `/` ابتدایی حذف می‌شود (برای نمونه `//hello` به صورت `/hello` فرستاده می‌شود).
 - فرمان‌های `/help`، `/status`، `/log` و `/context` محلی‌اند: به provider یا شبکه نیاز ندارند و بدون اعتبارنامه هم کار می‌کنند. این تضمین دربارهٔ اجرای نوبت مدل نیست.
+- `/retry` (TUI and line mode) continues an interrupted job. If the session's last turn ended with `provider_error`, `length`, `cancelled`, `interrupted`, or `max_steps`, it starts a new turn in the current mode with a fixed prompt asking the model to continue from where it stopped, without repeating finished steps. Tool results from the earlier turn are already in the history. Otherwise it prints "Nothing to retry" and sends nothing. It reads the reason from stored events, so it also works after `/load` or `--session`. A pending attachment is not sent with it.
+
+#### Layouts
+
+| Layout | What it shows |
+|---|---|
+| Classic (default) | The original frame: chat, right sidebar (80+ columns), status, composer, and hint rows |
+| Refresh | Header with `◆ YASH` and a five-cell context gauge (`▰▰▰▱▱ 58%`); `▍` marker on the first row of each message; `┃` rail beside tool lines; rounded three-row input box; hint row with the status right-aligned |
+| Zen | Centred header, one chat column of `min(88, cols - 4)` cells with `you`/`yash` label rows, no sidebar or divider, a centred input box at most 60 cells wide. **Ctrl+B** shows or hides the sidebar as a floating panel |
+| Cockpit | Header with the summary right-aligned, tab row, chat on the left, and a right pane of `floor(cols * 0.45)` cells with tabs Activity, Diff, Plan, and Session |
+
+- **Switching:** `/layout` opens a picker; ↑/↓ previews, **Enter** applies and saves, **Esc** restores the previous layout without writing. `/layout <name>` (case-insensitive) applies and saves directly; an unknown name lists the valid ones and changes nothing. **Ctrl+T** (`\x14`, or `\x1b[116;5u` with the enhanced keyboard protocol) cycles Classic, Refresh, Zen, Cockpit while no turn, choice prompt, or picker is active. In line mode `/layout` is reported as full-screen only.
+- **Persistence:** the confirmed layout is stored in the workspace SQLite `preferences` table under key `layout`, like theme and persona. A missing or unknown value means Classic. Layout and theme are independent.
+- **Width fallback:** what is drawn depends on the terminal width; the saved choice never changes. Cockpit below 110 columns draws Refresh. Classic and Refresh below 80 columns replace the sidebar with one summary row. Zen works down to 40×10.
+- **Cockpit tabs:** **Tab** with an empty composer and the command menu closed cycles the tabs; **F2** (`\x1bOQ`, `\x1b[12~`) selects Diff and **F3** (`\x1bOR`, `\x1b[13~`) selects Plan.
+  - **Activity:** the last 200 tool calls of this run as `HH:MM:SS ✓|✗|… tool target duration`.
+  - **Diff:** the old (`-`) and new (`+`) text of the last successful `edit_file` or `apply_patch`, not a file diff.
+  - **Plan:** the PLAN block.
+  - **Session:** the usual sidebar.
+  - Activity and Diff come from live tool events only, so a session loaded with `/load` starts with them empty. Nothing new is stored.
+
+#### Markdown tables in replies
+
+In the full-screen chat, a GitHub-style Markdown table in an assistant reply is drawn as a boxed table fitted to the chat column.
+
+- **What counts as a table:** a header row, a separator row of dashes and colons with the same cell count, and at least one body row.
+- **Alignment:** a right marker (`--:`) right-aligns a column. Left and center markers show as left.
+- **Pipes:** a `|` inside backticks or written as `\|` stays inside its cell.
+- **When it's converted:** only once complete, meaning a later line has started or the reply has finished. While streaming, the table shows as raw lines.
+- **Left raw:** tables inside fenced code blocks (``` or ~~~), and tables too wide to give each column at least 20 cells (or its natural width, if smaller).
+
+- **Look:** the default `rounded` style; the header row uses the theme's accent colour, frame rules are dimmed, and long body cells wrap.
+
+This changes only the TUI display. The stored message, session events, the model's context, `yash log`, and line-mode output keep the raw Markdown.
+
+#### Troubleshooting: `model error: incomplete`
+
+- **Meaning.** The provider's reply stream ended without a finish reason: no `finish_reason` and no `data: [DONE]` (OpenAI wire), or no `stop_reason` and no `message_stop` (Anthropic wire). This is usually a gateway or proxy cutting a long stream. A stream that ends with `[DONE]` or `message_stop` but no stated reason counts as complete when its text or tool calls are whole.
+- **Automatic retries.** A cut-off or empty reply is resent in the same step, up to `max_attempts` requests (default 3), waiting 1 s, 2 s, then 4 s. You see `Reply was cut off (incomplete); retrying 2/3`. The cut-off reply never enters history, and its tool calls never run. Only when every attempt is cut off does the turn end with this error.
+- **Continue.** Type `/retry` in the same session to continue the task. In Autopilot, a builder turn that ends with `provider_error` or `length` gets one continuation turn automatically. If that also fails, run `/autopilot` again: tasks saved as `done` in PLAN.json are skipped, and the interrupted task (`doing`) runs again.
+- **Diagnose.** `yash log <session> --json` shows `stream_end` (`done` or `eof`) on each `assistant/message` and `assistant/attempt`. Repeated `eof` attempts point at the gateway; try a higher `request_timeout_ms`, a shorter task, or another provider.
 
 در تمام‌صفحه `/commands` منوی فرمان را باز می‌کند. با فلش بالا/پایین مورد را انتخاب کنید؛ Tab آن فرمان را فقط در پیش‌نویس می‌گذارد و اجرا نمی‌کند. Enter وقتی منوی انتخاب باز است رفتار قبلی را حفظ می‌کند: فرمان انتخاب‌شده اجرا می‌شود (فرمان‌هایی با ورودی، مانند `/help` و `/log`، را می‌توان پس از Tab ویرایش کرد و سپس با Enter فرستاد). بیرون منو، Enter پیش‌نویس را می‌فرستد. ویرایش پیش‌نویس: فلش چپ/راست، Home/End، Backspace و Delete؛ وقتی پیش‌نویس خالی است Home/End گفتگو را جابه‌جا می‌کند.
 
@@ -118,6 +173,24 @@ yash run --autopilot --yes "Build a local expense tracker" --max-steps 200
 - `"approval": "allow"`: نوشتن و ویرایش فایل و اجرای `run_shell`، `run_node`، `git_diff` و عملیات `run` در `run_checks` را بدون پرسش تأیید کن. ذخیرهٔ حافظه، جایگزینی یا پاک‌کردن سند و قابلیت‌های ثبت‌شده همچنان از مسیر تأیید می‌گذرند. فقط در محیطی که به مدل و ورودی آن اعتماد دارید از این حالت استفاده کنید.
 
 منوی تأیید `(1/2/3)` سه گزینه دارد: `1` تأیید یک‌باره، `2` تأیید همین ابزار با همین آرگومان‌ها برای نشست جاری، و `3` رد. `y` و `n` میان‌برهای تأیید یک‌باره و رد هستند. در حالت تمام‌صفحه کلید را مستقیم بزنید؛ در حالت خطی پس از آن Enter بزنید. Ctrl+R لازم نیست. تأییدهای به‌یادسپرده‌شده با تعویض نشست، تنظیم حالت تأیید یا خروج پاک می‌شوند و در کانفیگ یا دیتابیس ذخیره نمی‌شوند.
+
+#### Persistent approval rules (`~/.yash/approvals.json`)
+
+Opt-in. The file lives only in the YASH home folder (`<home>/.yash/approvals.json`); a file inside the workspace is never read, and a home `.yash` inside the workspace or behind a link is refused. It is read once per process.
+
+```json
+{ "version": 1, "rules": [
+  { "tool": "run_shell", "command_prefix": "npm test" },
+  { "tool": "file_system", "path_prefix": "src" }
+] }
+```
+
+- `tool` is `run_shell` or `run_node` with `command_prefix`, or `file_system` with `path_prefix`; exactly one prefix per rule, at most 100 rules, no other keys.
+- A command rule matches when the command (for `run_node`, the code) starts with the prefix at a word boundary (`npm test` matches `npm test -- x`, not `npm testing`) and contains none of `& | ; < >`, a backtick, `$(` or a newline.
+- A path rule matches when the path, after symlink and escape checks, lies inside the prefix folder of the workspace.
+- A match counts as approval, also without a terminal; the tool result gets `approval_rule: true`. `approval: disable` still rejects everything.
+- Rules never cover writes to `yash.config.json`, Research always-ask tools (`run_shell`, `run_node`, `web_fetch` in Research), `update_memory` and `knowledge_memory` confirmations, or registered extensions.
+- Missing file: no rules. Malformed file: ignored, with one notice.
 
 در chat، `/approve` حالت کنونی را نشان می‌دهد. `/approve ask`، `/approve smart`، `/approve allow` و `/approve disable` با ورودی ترمینال، حالت را تا خروج تنظیم می‌کنند. فایل کانفیگ تغییر نمی‌کند.
 
@@ -193,6 +266,21 @@ yash run --autopilot --yes "Build a local expense tracker" --max-steps 200
 | `registrations` | `{}` | قابلیت‌های ثبت‌شده در کانفیگ مورد اعتماد |
 | `model_context_windows` | `{}` | نگاشت شناسهٔ مدل به اندازهٔ پنجرهٔ context در صورت گزارش نشدن توسط provider |
 
+### Anthropic wire: prompt caching and extended thinking
+
+With `api: "anthropic"`, every request uses prompt caching. Each `cache_control: {"type":"ephemeral"}` marker (a breakpoint) goes on:
+
+- **the system prompt:** sent as one text block, with the marker on it; omitted when there is no system text;
+- **the last tool definition:** omitted when no tools are sent;
+- **the last content block of the last user-role message:** for a tool-result turn, that is the last `tool_result`.
+
+That is at most 3 breakpoints, within Anthropic's limit of 4.
+
+- **Untouched:** assistant blocks, including thinking blocks and their signatures, are never changed, and the OpenAI wire is unchanged.
+- **Always on:** caching can't be turned off; there is no config key. If a gateway rejects `cache_control`, use the `openai` wire for that gateway.
+- **Usage:** gains `cache_read_tokens` and `cache_write_tokens`, from `cache_read_input_tokens` and `cache_creation_input_tokens`. `prompt_tokens` still counts all input tokens, cached or not. These fields are kept in the event log and summed in the metrics (see Metrics).
+- **Extended thinking:** set by `reasoning_effort`, as before. A non-empty value sends `thinking: {"type":"adaptive"}` with `output_config.effort`, and thinking blocks return with their signatures unchanged within the same turn.
+
 همهٔ پیش‌فرض‌های عددی به‌جز `max_file_bytes` و `max_command_chars` حدس‌اند (`UNMEASURED`) تا فاز ۲ آن‌ها را اندازه بگیرد.
 
 **تغییر نسبت به طرح اولیه:** `shell_timeout_ms` از `60000` به `300000` میلی‌ثانیه (۵ دقیقه برای هر فرمان `run_shell`) و `max_steps` از `25` به `150` درخواست مدل در هر نوبت افزایش یافت. این‌ها پیش‌فرض‌اند، نه سقف‌های بهینهٔ اندازه‌گیری‌شده. `max_steps` با کانفیگ یا `--max-steps` و `shell_timeout_ms` با کانفیگ قابل تغییر است. `request_timeout_ms` تنظیم مستقلی برای درخواست مدل است.
@@ -204,6 +292,7 @@ yash run --autopilot --yes "Build a local expense tracker" --max-steps 200
 | `load_capabilities` | `capabilities` (آرایهٔ نام ابزارها) | نه | نمایان کردن طرح‌وارهٔ قابلیت‌هایی مانند `edit_file`، `run_shell`، `run_node`، `update_memory` و `knowledge_memory` از درخواست بعدی مدل تا پایان همان نوبت؛ بدون اعطای مجوز اجرا |
 | `list_capabilities` | `{}` | نه | فقط با وجود قابلیت ثبت‌شده؛ فهرست نام، نوع و توضیح، بدون بارگذاری یا اجرا |
 | `ask_user` | `question`، `options` | نه | یک سؤال تک‌خطی تا ۲۰۰ نویسه و ۲ تا ۹ گزینهٔ متمایز تک‌خطی، هرکدام تا ۸۰ نویسه؛ خروجی JSON با `choice` (شماره از ۱) و `option` (متن گزینه)، یا خطا اگر پاسخی نرسد |
+| `visualize` | `kind` and the data for that kind (see below) | No | Draws a table, bar chart, or line chart as text; offered in Build, Plan, and Research |
 | `file_system` | `operation`، `path` و فیلدهای عملیات | فقط برای نوشتن و ویرایش | عملیات `read_file`، `list_dir`، `find`، `code_lookup`، `write_file`، `edit_file` و `apply_patch` |
 | `run_shell` | `command` | بله | `cmd.exe` در Windows و `/bin/sh` در بقیه؛ کد خروج و خروجی ترکیبی |
 | `code_mode` | `code` (رشتهٔ JSON) | برای هر گام طبق ابزار | اجرای ترتیبی حداکثر هشت فراخوانی با خروجی گزینشی |
@@ -213,6 +302,31 @@ yash run --autopilot --yes "Build a local expense tracker" --max-steps 200
 | `update_memory` | `scope`، `note` | هر بار، حتی با `--yes` | افزودن یک یادداشت تک‌خطی به `YASH_MEMORY.md` (`project`) یا `~/.yash/memory.md` (`global`)؛ سقف هر فایل ۴۰۹۶ بایت UTF-8 |
 | `knowledge_memory` | `operation`، `scope`، `kind`، `value` برای `search` و `write` | `write` و `clear` هر بار، حتی با `--yes` | خواندن، جست‌وجوی لفظی بدون حساسیت به بزرگی حروف، جایگزینی کل سند یا خالی کردن آن |
 
+### `visualize`
+
+Draws structured data as text with `src/chart.ts`. The description tells the model the user already sees the chart, so its reply should give the takeaway rather than repeat the data.
+
+| `kind` | Arguments | Drawing |
+|---|---|---|
+| `table` | `columns` (strings), `rows` (lists of strings, numbers, booleans, or null), optional `style` | Table with a header row. Numeric columns are right-aligned on every line. Short rows are padded and long rows cut. When too wide, the widest columns shrink; body cells wrap at spaces (a longer word is broken) and a row is as tall as its tallest cell. Header cells are cut with `…` |
+| `bar` | `labels` (strings), `values` (numbers), same length | One bar per label, scaled to the largest absolute value, with eighth-block steps. Negative values grow left of a zero axis |
+| `line` | `series` (`[{name, values}]`, equal lengths), optional `labels` (one per point) | Grid with max, middle, and min y labels, an x-axis, one marker per series (`● ○ ◆ ◇ ▲`), and a legend. `labels` adds an `x: first … last` line. More points than columns are averaged |
+
+- **Common arguments:** optional `title` (at most 200 characters) and `width` (20–200 columns, default 72).
+- **Table `style`:** `rounded` (default, corners `╭ ╮ ╰ ╯`), `grid` (square corners `┌ ┐ └ ┘`, the pre-1.5 look), or `minimal` (no frame or vertical lines, columns separated by two spaces, one `─` rule under the header). Any other value, or `style` on a bar or line chart, is an `is_error` reason.
+- **Limits:** at most 200 rows or bars, 50 columns, 5 series, and 2000 points per series.
+- **Errors:** invalid input, an argument that belongs to another kind, a limit overrun, or a non-finite number (for example `1e999`) returns a short `is_error` reason. Nothing is drawn.
+- **Output:** the result is the chart text, capped at `max_output_chars`. It never asks for approval.
+- **Where it's offered:**
+  - Build: offered directly, not deferred.
+  - Plan and Research: offered.
+  - Conversation (no tools) and the Autopilot planner's read-only tool set: not offered.
+- **Display:**
+  - Full-screen chat: a successful result appears as the full chart instead of the one-line tool summary. The chart is redrawn from the call's arguments at `min(width, chat column width)` for the current layout, once when the result arrives (a later resize or layout change does not redraw it). Table header rows and titles use the accent colour; frame rules and the `(N more columns not shown)` note are dimmed. If redrawing fails, the stored text is shown. The stored result and the model's copy stay the tool's own render.
+  - Line mode: the chart is written to stdout followed by a newline, while the usual summary line still goes to stderr.
+  - `--json`: prints no chart.
+- **Character set:** charts use only single-cell box-drawing and block characters (U+2500–U+259F), which legacy conhost draws at one column. Width is counted in terminal cells: CJK (East Asian Wide and Fullwidth) characters and pictographic emoji at U+1F000 or above count as two, combining marks and zero-width joiners as none. A wide character is never split at a column edge; the gap is padded. Emoji below U+1F000 (for example ☀) count as one.
+
 برای `knowledge_memory` ابتدا `load_capabilities` را با `{"capabilities":["knowledge_memory"]}` فراخوانی کنید. نمونهٔ جست‌وجو: `{"operation":"search","scope":"global","kind":"knowledge","value":"build"}`. برای `read` و `clear`، `value` را نفرستید.
 
 دانش در `YASH_KNOWLEDGE.md` (`project`) یا `~/.yash/knowledge.md` (`global`) ذخیره می‌شود؛ سقف هر سند ۱۶۳۸۴ بایت UTF-8 است و فقط درخواستی خوانده می‌شود. حافظه همان فایل‌های `update_memory` است و به‌عنوان متن نامطمئن به نوبت‌های بعدی اضافه می‌شود. عامل‌های یک workspace اسناد پروژه را به اشتراک می‌گذارند؛ اسناد سراسری برای workspaceهای همان حساب سیستم‌عامل مشترک‌اند. همگام‌سازی شبکه وجود ندارد. رمز و توکن ذخیره نکنید. اگر پس از توقف ناگهانی قفل `<document>.lock` باقی ماند، تنها پس از اطمینان از توقف همهٔ نویسنده‌ها، پوشهٔ خالی قفل را حذف کنید.
@@ -221,7 +335,7 @@ yash run --autopilot --yes "Build a local expense tracker" --max-steps 200
 
 برای `run_node` ابتدا `load_capabilities` را با `{"capabilities":["run_node"]}` فراخوانی کنید. سقف اندازهٔ `code` برابر `max_file_bytes` است؛ مهلت و سقف خروجی همان تنظیمات `run_shell` هستند. این ابزار sandbox نیست: کد با دسترسی‌های کاربر اجرا می‌شود. در اجرای YASH با Bun، باید Node.js در `PATH` نصب باشد.
 
-در `file_system`، عملیات `write_file` به `content` و `edit_file` به `old_text` و `new_text` نیاز دارد. `edit_file` با `load_capabilities` از درخواست بعدی به همین ابزار اضافه می‌شود؛ ابزار جداگانه نیست. `old_text` باید غیرخالی و یکتا باشد؛ `new_text` خالی یعنی حذف. نوشتن و ویرایش در `.git`، `.yash` و `yash.config.json` ممنوع است. `list_dir` نام‌ها را مرتب می‌کند و برای پوشه‌ها `/` می‌گذارد. `find` از پوشهٔ `path` به‌صورت بازگشتی فایل‌ها و پوشه‌ها را با `pattern` (الگوی نام، مانند `*.ts`) پیدا می‌کند و مسیرهای نسبی از ریشهٔ workspace را برمی‌گرداند. پیوندهای نمادین و پوشهٔ `.yash` در ریشه نادیده گرفته می‌شوند. حساسیت به بزرگی حروف و تطبیق نام‌های نقطه‌دار تابع قواعد runtime است.
+در `file_system`، عملیات `write_file` به `content` و `edit_file` به `old_text` و `new_text` نیاز دارد. `edit_file` با `load_capabilities` از درخواست بعدی به همین ابزار اضافه می‌شود؛ ابزار جداگانه نیست. `old_text` باید غیرخالی و یکتا باشد؛ `new_text` خالی یعنی حذف. نوشتن و ویرایش در `.git` و `.yash` ممنوع است. نوشتن در `yash.config.json` ریشه همیشه تأیید می‌خواهد، حتی با `approval: allow` یا تأیید نشست. `list_dir` نام‌ها را مرتب می‌کند و برای پوشه‌ها `/` می‌گذارد. `find` از پوشهٔ `path` به‌صورت بازگشتی فایل‌ها و پوشه‌ها را با `pattern` (الگوی نام، مانند `*.ts`) پیدا می‌کند و مسیرهای نسبی از ریشهٔ workspace را برمی‌گرداند. پیوندهای نمادین و پوشهٔ `.yash` در ریشه نادیده گرفته می‌شوند. حساسیت به بزرگی حروف و تطبیق نام‌های نقطه‌دار تابع قواعد runtime است.
 
 - `code_lookup` با `rg` در PATH، متن ثابت `query` را در فایل یا پوشهٔ `path` پیدا می‌کند و شمارهٔ خط را برمی‌گرداند. این عملیات جست‌وجوی نماد نیست؛ قواعد ignore در `rg` برقرارند.
 - `apply_patch` در `file_system` به `path` و `patch` نیاز دارد. `patch` رشتهٔ JSON شامل ۱ تا ۶۴ جفت `old_text` و `new_text` است. هر `old_text` باید در متن اصلی یک بار پیدا شود و بازه‌ها نباید هم‌پوشانی داشته باشند. همهٔ تغییرات روی یک فایل UTF-8 موجود، یکجا اعمال می‌شوند؛ ساخت و حذف فایل یا unified diff پشتیبانی نمی‌شود.
@@ -250,7 +364,38 @@ yash run --autopilot --yes "Build a local expense tracker" --max-steps 200
 - مدل با `list_capabilities` فقط نام، نوع و توضیح را می‌بیند. `load_capabilities` طرح‌وارهٔ نام‌های انتخابی را از درخواست بعدی تا پایان نوبت نمایان می‌کند. مسیرها و نشانی‌ها در فهرست مدل نیستند، اما در کانفیگ و لاگ نشست ثبت می‌شوند؛ در کانفیگ رمز یا توکن نگذارید.
 - فراخوانی ثبت‌شده حتی با `--yes` از مسیر تأیید عبور می‌کند؛ `disable` آن را رد می‌کند. پرسش تأیید در CLI و TUI مسیر فایل یا نام و نشانی ابزار MCP را نشان می‌دهد. MCP آرگومان‌ها را به همان نشانی می‌فرستد؛ پیش از تأیید مقصد و داده‌ها را بررسی کنید. پاسخ، دادهٔ نامطمئن است.
 - `function`: ماژول محلی با `export default (args, { cwd, signal }) => text`؛ پاسخ می‌تواند Promise باشد. کد در همان فرایند YASH و با دسترسی‌های آن اجرا می‌شود؛ فقط کد مورد اعتماد و مسیر مطلق وارد کنید. لغو تابع تعاونی است.
-- `mcp`: ثبت صریح یک ابزار به ازای هر نام، با HTTP Streamable و پاسخ JSON (`2025-03-26`)؛ بدون SSE، stdio، احراز هویت یا کشف خودکار. فقط HTTPS یا HTTP روی IP لوپ‌بک، بدون تغییر مسیر. `args` فقط نام فیلدهای رشته‌ای الزامی است.
+- `mcp`: ثبت صریح یک ابزار به ازای هر نام، با HTTP Streamable. فقط HTTPS یا HTTP روی IP لوپ‌بک، بدون تغییر مسیر؛ بدون stdio یا کشف خودکار. جزئیات در بخش «MCP servers» پایین.
+
+#### MCP servers
+
+- **Protocol.** YASH offers `2025-11-25` and accepts a server that answers `2025-11-25`, `2025-06-18`, or `2025-03-26`; the negotiated version is sent on later requests. Any 2xx reply to the initialized notification is accepted. Replies may be `application/json` or `text/event-stream`; for a stream, the first message with the matching request ID is used and everything else is ignored. An `mcp` entry opens one session per call; an `mcp_server` entry reuses one session per entry for the whole turn. Sessions are closed with DELETE.
+- **Arguments.** Each `mcp` entry takes exactly one of:
+  - `"args": ["name", ...]`: every listed name is a required string argument (unchanged behavior).
+  - `"schema": "server"`: the server's own `inputSchema` from `tools/list`, so arrays, objects, and optional arguments work. The list is read once per server URL and key name and cached for 5 minutes, failures included, following `nextCursor` for at most 10 pages. The schema must be `type: "object"`, at most 32 KB, nested at most 8 levels, with at most 64 properties; only the keywords `type`, `properties`, `required`, `items`, `enum`, `description`, `default`, `minimum`, `maximum`, `minLength`, `maxLength`, `minItems`, `maxItems`, `format`, `anyOf`, `oneOf`, and `additionalProperties` are kept. Descriptions are escaped and cut to 300 characters. The tool description shown to the model is always the one from your config. A registration whose schema cannot be loaded or fails a check is left out of that turn, with one notice naming it and the reason. The server validates the arguments; YASH only checks that they are one JSON object within `max_file_bytes`.
+- **Authentication.** Optional `"api_key_env": "NAME"` names a key, resolved at call time from the environment, then the encrypted key store (`yash keys set NAME`). It is sent as `Authorization: Bearer <key>` only to that URL, on every request of the session. The key is never written to the config, and it is redacted from tool results, errors, and the session log. A missing key fails with a message naming it, and nothing is sent. HTTP 401 or 403 reports the status only.
+- Every MCP call still needs approval, exactly as before.
+
+- **`mcp_server` (one entry per server).** `{ "kind": "mcp_server", "url", "tools": [...], "description", "api_key_env"? }`. `tools` is required: 1-64 unique tool names. Each becomes a callable tool named `<id>_<tool>` (at most 64 characters, no clash with another registration) using the server's sanitized schema, exactly like `"schema": "server"`. A listed tool the server does not offer is left out with a notice; server tools not in `tools` are never exposed. URL, key, and approval rules are the same as `mcp`; the approval prompt shows `MCP <tool> at <url>`.
+
+TinyFish example (web search and page fetch; https://agent.tinyfish.ai/api-keys). First store the key with `yash keys set TINYFISH_API_KEY`, then add one entry to the trusted config. It exposes `ext_tinyfish_search` and `ext_tinyfish_fetch_content`:
+
+```json
+"registrations": {
+  "ext_tinyfish": { "kind": "mcp_server", "url": "https://agent.tinyfish.ai/mcp", "tools": ["search", "fetch_content"], "api_key_env": "TINYFISH_API_KEY", "description": "TinyFish web search and page fetch. Prefer these over web_search and web_fetch." }
+}
+```
+
+The older form, one `mcp` entry per tool, still works:
+
+```json
+"registrations": {
+  "ext_tinyfish_search": { "kind": "mcp", "url": "https://agent.tinyfish.ai/mcp", "tool": "search", "schema": "server", "api_key_env": "TINYFISH_API_KEY", "description": "TinyFish web search. Prefer this over web_search." },
+  "ext_tinyfish_fetch": { "kind": "mcp", "url": "https://agent.tinyfish.ai/mcp", "tool": "fetch_content", "schema": "server", "api_key_env": "TINYFISH_API_KEY", "description": "TinyFish page fetch (one or more URLs). Prefer this over web_fetch." }
+}
+```
+
+- Never register tools that spend money (for example TinyFish `top_up_wallet`), and do not register tools that start long background runs unless you need them.
+- If you register `run_web_automation` and it returns any error, the run may still be executing. Check with `get_run` or `list_runs` before retrying; never retry blindly.
 - `skill`: مسیر مطلق فایل UTF-8. پس از تأیید، متن به‌عنوان مرجع نامطمئن خوانده می‌شود؛ نه اجرا می‌شود و نه به پیام سیستم ارتقا می‌یابد. برای استفاده از [چک‌لیست بازبینی کد YASH](../skills/review/SKILL.md)، در `registrations` نام `ext_review` را با `kind: "skill"`، توضیح و مسیر مطلق همین فایل ثبت کنید.
 
 ## دیتابیس
@@ -317,6 +462,7 @@ Installed search CLIs: set `web_search_cli` to an ordered list of `"ddgr"` and/o
 | `unknown_effects` | `tool/result` با `meta.unknown` |
 | `discarded_replies` | تعداد `assistant/attempt` |
 | `prompt_tokens`، `completion_tokens` | مجموع `usage` همهٔ پاسخ‌ها، شامل دورریخته‌ها |
+| `cache_read_tokens`، `cache_write_tokens` | prompt-cache tokens read and written (subsets of `prompt_tokens`), summed over all replies including discarded ones. `null` when no reply reported them, so `yash metrics` and the TUI TOKENS section show these rows only for providers that report caching |
 | `usage_missing` | پاسخ‌هایی که provider توکنشان را گزارش نکرد |
 | `retries` | مجموع `attempts - 1` |
 | `max_request_chars` | بزرگ‌ترین `request_chars` |
@@ -342,3 +488,11 @@ Installed search CLIs: set `web_search_cli` to an ordered list of `"ddgr"` and/o
 - Persistence: status comes from the workspace SQLite database (indexed by event type), so it persists across sessions and restarts. A crashed run without `autopilot/end` keeps `[>]` until the same plan runs again.
 - Refresh: `PLAN.json` is read at startup, on resize, and after each turn or Autopilot run, with at most one read at a time; status is re-queried on each plan, task, and end event during a run.
 - The section is hidden on terminals narrower than 80 columns and when `PLAN.json` is missing, unreadable, or invalid. No chat message is shown. When rows run short, it keeps the header and at least one task and shows a window around the active task.
+
+### Layers
+
+- **Core** (no UI): `loop.ts` (turns, sessions), `tools.ts`, `autopilot.ts`, `provider.ts` with the `openai.ts`/`anthropic.ts` wires, `db.ts`, `config.ts`, `secrets.ts`, `memory.ts`, `web-search.ts`, `chat-commands.ts`. They never import a front end and report through callbacks (`onDelta`, `onEvent`, `approve`, `askUser`).
+- **`src/session.ts`**: UI-free logic shared by both front ends: provider construction and lazy key resolution, the approval policy and session grants, Git status sampling, and PLAN task state. It returns plain data and never writes to the terminal.
+- **`src/screen.ts`**: pure layout (frames, wrapping, themes, the PLAN sidebar window). It imports only `text.ts`.
+- **`src/chart.ts`**: pure text renderer for tables, bar charts, and line charts, and for the TUI's Markdown table conversion. It returns `string[]` or `string`, does no I/O, and imports only `text.ts`. The `visualize` tool (`tools.ts`) and `tui.ts` call it; `tui.ts` converts reply tables before handing lines to `screen.ts`.
+- **Front ends**: `src/cli.ts` (argument parsing, line mode, `--json`) and `src/tui.ts` (full-screen chat, started by `cli.ts` when both ends are a TTY). They collect input, call the core and `session.ts`, and render. Only `cli.ts` imports `tui.ts`, and only `tui.ts` imports `screen.ts`; `tests/session.test.ts` enforces these rules.

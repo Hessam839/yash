@@ -463,3 +463,38 @@ test('web_search fallback: uddg links decode and only http/https targets outside
     'javascript:alert(1)', 'https://duckduckgo.com/y.js?ad=1', '//duckduckgo.com/l/?uddg=https%3A%2F%2Fduckduckgo.com%2Fx', 'file:///etc/passwd'])
     assert.equal(ddgTarget(bad), undefined, bad);
 });
+
+test('httpUrl: needs an http(s) scheme and a non-empty host right after //', async () => {
+  const { httpUrl } = await import('../src/web-search.ts');
+  for (const good of ['https://example.com/a', 'HTTP://Example.com', 'http://127.0.0.1:8080/x']) assert.equal(httpUrl(good), true, good);
+  for (const bad of ['http:///go/v1/AVRy', 'https:///x', 'http:example.com', 'http:/\\example.com', 'http:\\\\example.com', 'http://@example.com',
+    'http://?q', 'http://#x', 'ftp://example.com', '', 'http:// example.com'])
+    assert.equal(httpUrl(bad), false, bad);
+});
+
+test('web_search SearXNG: results with an empty host are dropped; web_fetch rejects them before any request', async () => {
+  delete process.env.YASH_BRAVE_API_KEY;
+  const noHost = { title: 'Redirect', url: 'http:///go/v1/AVRyBVv0GfcmayVI', content: 'no host' };
+  const real = { title: 'Real', url: 'https://nodejs.org/en/about/previous-releases', content: 'ok' };
+  await withThree(json('unused', 500), json({ results: [noHost, real] }), html(DDG_PAGE), async (search, seen) => {
+    const r = await search();
+    assert.equal(r.is_error, false, r.content);
+    assert.equal(r.content, 'Source: SearXNG (Brave unavailable: YASH_BRAVE_API_KEY is not set)\n1. Real\n   https://nodejs.org/en/about/previous-releases\n   ok');
+    assert.equal(seen.ddg.length, 0);
+  });
+  // Every result dropped: SearXNG reports no results and the next backend runs.
+  await withThree(json('unused', 500), json({ results: [noHost] }), html(DDG_PAGE), async (search, seen) => {
+    const r = await search();
+    assert.ok(r.content.startsWith('Source: DuckDuckGo (Brave unavailable: YASH_BRAVE_API_KEY is not set; SearXNG HTTP 200, no results)'), r.content);
+    assert.equal(seen.ddg.length, 1);
+  });
+  let fetched = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { fetched++; throw new Error('no request expected'); }) as typeof fetch;
+  try {
+    const r = await fetchExec('http:///go/v1/x');
+    assert.equal(r.is_error, true);
+    assert.match(r.content, /expected an http or https URL/);
+  } finally { globalThis.fetch = realFetch; }
+  assert.equal(fetched, 0, 'no request made');
+});

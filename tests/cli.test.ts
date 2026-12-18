@@ -3,13 +3,15 @@ import assert from 'node:assert/strict';
 import { spawn, type SpawnOptions } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
+import { loadConfig } from '../src/config.ts';
 import { Store } from '../src/db.ts';
 import type { ScriptStep } from '../src/provider.ts';
+import { T } from '../src/text.ts';
 
 const CLI = join(import.meta.dirname, '..', 'src', 'cli.ts');
 const WRITE: ScriptStep = { tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: 'سلام.txt', content: 'درود' } }] };
@@ -55,6 +57,35 @@ describe('cli', () => {
     assert.deepEqual({ turns: m.turns, steps: m.steps, tool_calls: m.tool_calls, tool_errors: m.tool_errors, prompt_tokens: m.prompt_tokens, usage_missing: m.usage_missing },
       { turns: 1, steps: 2, tool_calls: 1, tool_errors: 0, prompt_tokens: 30, usage_missing: 1 });
     assert.deepEqual(m.end_reasons, { done: 1 });
+  });
+
+  test('cli: line mode prints a visualize chart to stdout; --json does not', async () => {
+    const steps: ScriptStep[] = [
+      { tool_calls: [{ name: 'visualize', arguments: { kind: 'table', columns: ['fruit', 'qty'], rows: [['apple', 3]] } }] },
+      { content: 'done\nSTATUS: DONE' },
+    ];
+    const w = workspace(steps);
+    const run = await w.yash('run', 'chart', '--script', w.script);
+    assert.equal(run.code, 0, run.err);
+    assert.ok(run.out.includes('╭───────┬─────╮\n│ fruit │ qty │\n├───────┼─────┤\n│ apple │   3 │\n╰───────┴─────╯\n'), run.out);
+    assert.ok(!run.err.includes('│ fruit'), 'the chart goes to stdout only');
+    const json = await workspace(steps).yash('run', 'chart', '--script', w.script, '--json');
+    assert.equal(json.code, 0, json.err);
+    assert.equal(JSON.parse(json.out).reason, 'done');
+    assert.ok(!json.out.includes('╭') && !json.err.includes('╭'));
+  });
+
+  test('cli: a cut-off reply is retried with a notice on stderr; --json prints no notice', async () => {
+    const steps: ScriptStep[] = [{ content: 'half', finish_reason: 'incomplete' }, { content: 'whole\nSTATUS: DONE' }];
+    const w = workspace(steps);
+    const run = await w.yash('run', 'task', '--script', w.script);
+    assert.equal(run.code, 0, run.err);
+    assert.ok(run.err.includes('Reply was cut off (incomplete); retrying 2/3'), run.err);
+    assert.ok(run.out.includes('whole'));
+    const json = await workspace(steps).yash('run', 'task', '--script', w.script, '--json');
+    assert.equal(json.code, 0, json.err);
+    assert.equal(JSON.parse(json.out).reason, 'done');
+    assert.ok(!json.err.includes('Reply was cut off'), json.err);
   });
 
   test('cli: autopilot saves a read-only plan, verifies in order, and stops on a failed check', async () => {
@@ -192,6 +223,34 @@ describe('cli', () => {
     assert.equal(other.status, 0, other.stderr);
     assert.match(other.stderr, /session "Project notes" not found/);
     assert.doesNotMatch(other.stderr, /Loaded session/);
+  });
+
+  test('cli: /retry continues an interrupted turn after /load with the earlier tool results; a finished turn has nothing to retry', async () => {
+    const w = workspace([
+      { tool_calls: [{ name: 'file_system', arguments: { operation: 'read_file', path: 'a.txt' } }] },
+      { error: 'HTTP 500: gateway' },
+      { content: 'continued\nSTATUS: DONE' },
+    ]);
+    writeFileSync(join(w.cwd, 'a.txt'), 'note-in-file');
+    const db = join(w.cwd, 'retry.db');
+    const run = (await exec(process.execPath, [CLI, 'chat', '--config', w.config, '--db', db, '--cwd', w.cwd, '--script', w.script, '--json'],
+      { input: '/name job\nhello\n/new\n/retry\n/load job\n/retry\n/retry\n/exit\n', encoding: 'utf8', env: { ...process.env, NODE_NO_WARNINGS: '1' }, timeout: 60_000 }));
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(run.stderr.split(T.nothingToRetry).length - 1, 2, 'the new session and the finished turn have nothing to retry');
+    const results = run.stdout.trim().split('\n').map((l) => JSON.parse(l));
+    assert.deepEqual(results.map((r) => r.reason), ['provider_error', 'done'], 'exactly one retried turn');
+    const store = new Store(db);
+    try {
+      const events = store.events(results[1].session_id);
+      const prompts = events.filter((e) => e.type === 'user/message').map((e) => e.payload.content);
+      assert.deepEqual(prompts, ['hello', T.retryPrompt('provider_error')]);
+      // The retried request is rebuilt from the log, so the earlier tool call and result are part of it.
+      assert.ok(events.some((e) => e.type === 'tool/result' && e.payload.content.includes('note-in-file')));
+      const header = events.slice(events.findLastIndex((e) => e.type === 'turn/start')).find((e) => e.type === 'request/header')!.payload;
+      assert.ok(header.context.source_estimates.tool > 0, 'tool result in the retried request');
+      assert.equal(header.message_count, 5, 'system, hello, assistant tool call, tool result, retry prompt');
+      assert.equal(results[0].session_id, results[1].session_id);
+    } finally { store.close(); }
   });
 
   test('cli: piped chat cannot change approval mode', async () => {
@@ -345,7 +404,8 @@ describe('cli', () => {
   });
 
   // Key store: CLI subprocesses preload a fake OS protector and get their own temp home.
-  const FAKE = pathToFileURL(join(import.meta.dirname, 'fake-protector.ts')).href;
+  // Bun cannot load a percent-encoded file URL preload (a workspace path with spaces); Node needs a URL for a Windows drive path.
+  const FAKE = process.versions.bun ? join(import.meta.dirname, 'fake-protector.ts') : pathToFileURL(join(import.meta.dirname, 'fake-protector.ts')).href;
   const STORED = 'stored-key-0123456789abcdef';
   function keyWorkspace(baseUrl = '') {
     const home = mkdtempSync(join(tmpdir(), 'yash-keys-home-'));
@@ -397,6 +457,95 @@ describe('cli', () => {
     assert.equal(removed.code, 0, removed.err);
     assert.equal((await w.sync(['keys', 'list'])).out, '');
     assert.equal((await w.sync(['keys', 'remove', 'YASH_API_KEY'])).code, 1);
+  });
+
+  // A local /models endpoint that records the auth headers it receives.
+  async function modelsServer(status = 200) {
+    const seen: { auth?: string; xApiKey?: string; path?: string }[] = [];
+    const server = createServer((req, res) => {
+      seen.push({ auth: req.headers.authorization, xApiKey: req.headers['x-api-key'] as string | undefined, path: req.url });
+      res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify({ data: [{ id: 'a' }, { id: 'b' }] }));
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`, seen, close: () => new Promise((r) => server.close(r)) };
+  }
+  const PROVIDER_KEY = 'provider-secret-0123456789abcdef';
+  const answers = (...lines: string[]) => lines.join('\n') + '\n';
+
+  test('cli add-provider: piped anthropic setup writes a valid v2 config, stores the key, and probes with x-api-key', async () => {
+    const w = keyWorkspace();
+    const config = join(w.cwd, 'yash.config.json');
+    rmSync(config); // a missing file is created
+    const server = await modelsServer();
+    try {
+      const r = await w.sync(['add-provider'], answers('myprov', 'My Provider', 'anthropic', server.url + '/', 'claude-x', PROVIDER_KEY, ''));
+      assert.equal(r.code, 0, r.err);
+      assert.ok(!(r.out + r.err).includes(PROVIDER_KEY), 'key never printed');
+      assert.match(r.out, /Saved provider myprov to .*yash\.config\.json; API key stored as MYPROV_API_KEY\./);
+      assert.match(r.out, /connection OK \(2 models\)/);
+      assert.deepEqual(server.seen.map((s) => [s.path, s.xApiKey, s.auth]), [['/v1/models', PROVIDER_KEY, undefined]]);
+      const text = readFileSync(config, 'utf8');
+      assert.ok(!text.includes(PROVIDER_KEY), 'key never in the config');
+      const saved = JSON.parse(text);
+      assert.equal(saved.config_version, 2);
+      assert.equal(saved.default_provider, 'myprov', 'the first real provider defaults to yes');
+      assert.deepEqual(saved.providers.myprov, { provider_name: 'My Provider', api: 'anthropic', base_url: server.url, model: 'claude-x', api_key_env: 'MYPROV_API_KEY' });
+      assert.equal(loadConfig(config).api, 'anthropic', 'loadConfig accepts the result');
+      assert.equal((await w.sync(['keys', 'list'])).out, 'MYPROV_API_KEY\n');
+    } finally { await server.close(); }
+  });
+
+  test('cli add-provider: openai probe uses Bearer; v1 config is converted keeping other keys; 401 warns and exits 0', async () => {
+    const w = keyWorkspace();
+    const config = join(w.cwd, 'yash.config.json');
+    writeFileSync(config, JSON.stringify({ base_url: 'https://old.example/v1', model: 'old-m', approval: 'allow', max_steps: 42, lm_studio_model: 'qwen' }));
+    const server = await modelsServer(401);
+    try {
+      const r = await w.sync(['add-provider'], answers('router-9', '', '', server.url, '', PROVIDER_KEY, 'n'));
+      assert.equal(r.code, 0, r.err);
+      assert.match(r.err, /warning: connection check failed \(HTTP 401\)/);
+      assert.ok(!(r.out + r.err).includes(PROVIDER_KEY));
+      assert.deepEqual(server.seen.map((s) => s.auth), [`Bearer ${PROVIDER_KEY}`]);
+      const saved = JSON.parse(readFileSync(config, 'utf8'));
+      assert.deepEqual(saved, {
+        config_version: 2, default_provider: 'default', approval: 'allow', max_steps: 42,
+        providers: {
+          default: { provider_name: 'default', api: 'openai', base_url: 'https://old.example/v1', model: 'old-m', api_key_env: 'YASH_API_KEY' },
+          lmstudio: { provider_name: 'LM Studio', api: 'openai', base_url: 'http://127.0.0.1:1234/v1', model: 'qwen' },
+          'router-9': { provider_name: 'router-9', api: 'openai', base_url: server.url, api_key_env: 'ROUTER_9_API_KEY' },
+        } });
+      assert.equal(loadConfig(config).max_steps, 42);
+    } finally { await server.close(); }
+  });
+
+  test('cli add-provider: an unconfirmed replace and invalid answers leave the file unchanged and exit nonzero', async () => {
+    const w = keyWorkspace();
+    const config = join(w.cwd, 'yash.config.json');
+    const before = JSON.stringify({ config_version: 2, default_provider: 'p', providers: { p: { api: 'openai', base_url: 'https://p.example/v1' } } });
+    writeFileSync(config, before);
+    for (const input of [
+      answers('p', 'n'),                                              // replacing needs y
+      answers('P!'),                                                  // invalid ID
+      answers('q', '', 'gemini'),                                     // invalid API type
+      answers('q', '', 'openai', 'ftp://x.example'),                  // invalid URL scheme
+      answers('q', '', 'openai', 'https://u:pw@x.example/v1'),        // credentials in the URL
+      answers('q', '', 'openai', 'https:///v1'),                      // no host
+      answers('q', '', 'openai'),                                     // input ends early
+    ]) {
+      const r = await w.sync(['add-provider'], input);
+      assert.equal(r.code, 1, `${JSON.stringify(input)}: ${r.err}`);
+      assert.match(r.err, /nothing was saved/i);
+      assert.equal(readFileSync(config, 'utf8'), before, JSON.stringify(input));
+    }
+    assert.equal((await w.sync(['keys', 'list'])).out, '', 'no key stored');
+    // Replacing with y works; an empty key stores nothing and leaves api_key_env unset ('' after loading).
+    const ok = await w.sync(['add-provider'], answers('p', 'y', 'P', '', 'http://127.0.0.1:9/v1', '', '', 'y'));
+    assert.equal(ok.code, 0, ok.err);
+    assert.match(ok.out, /no API key stored/);
+    assert.match(ok.err, /warning: connection check failed/);
+    const saved = JSON.parse(readFileSync(config, 'utf8'));
+    assert.deepEqual(saved.providers.p, { provider_name: 'P', api: 'openai', base_url: 'http://127.0.0.1:9/v1', api_key_env: '' });
+    assert.equal(loadConfig(config).providers!.p.api_key_env, '');
   });
 
   test('cli keys: a stored key authenticates a run, env overrides it, and it never reaches events or child processes', async () => {

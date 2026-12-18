@@ -1,0 +1,181 @@
+{
+  "source": "live",
+  "generated_at": "2026-12-18T20:45:59.528Z",
+  "node": "v26.7.0",
+  "platform": "win32",
+  "model": "cx/gpt-6.2-sol",
+  "context_window": 400000,
+  "results": [
+    {
+      "task": 1,
+      "reason": "done",
+      "exit": 0,
+      "wall_ms": 16807,
+      "steps": 5,
+      "tool_calls": 4,
+      "tool_errors": 2,
+      "files": [
+        "hello.txt"
+      ],
+      "requests": [
+        {
+          "step": 1,
+          "estimated": 7372,
+          "prompt_tokens": 4284,
+          "estimate_error": 1.721
+        },
+        {
+          "step": 2,
+          "estimated": 7859,
+          "prompt_tokens": 4354,
+          "estimate_error": 1.805
+        },
+        {
+          "step": 3,
+          "estimated": 8346,
+          "prompt_tokens": 4424,
+          "estimate_error": 1.887
+        },
+        {
+          "step": 4,
+          "estimated": 9066,
+          "prompt_tokens": 4533,
+          "estimate_error": 2
+        },
+        {
+          "step": 5,
+          "estimated": 9478,
+          "prompt_tokens": 4601,
+          "estimate_error": 2.06
+        }
+      ]
+    },
+    {
+      "task": 2,
+      "reason": "done",
+      "exit": 0,
+      "wall_ms": 15180,
+      "steps": 4,
+      "tool_calls": 3,
+      "tool_errors": 0,
+      "files": [
+        "fizzbuzz.js"
+      ],
+      "requests": [
+        {
+          "step": 1,
+          "estimated": 7461,
+          "prompt_tokens": 4305,
+          "estimate_error": 1.733
+        },
+        {
+          "step": 2,
+          "estimated": 8032,
+          "prompt_tokens": 4429,
+          "estimate_error": 1.814
+        },
+        {
+          "step": 3,
+          "estimated": 8752,
+          "prompt_tokens": 4538,
+          "estimate_error": 1.929
+        },
+        {
+          "step": 4,
+          "estimated": 9189,
+          "prompt_tokens": 4623,
+          "estimate_error": 1.988
+        }
+      ]
+    },
+    {
+      "task": 3,
+      "reason": "done",
+      "exit": 0,
+      "wall_ms": 9484,
+      "steps": 2,
+      "tool_calls": 1,
+      "tool_errors": 0,
+      "files": [
+        "notes.md"
+      ],
+      "requests": [
+        {
+          "step": 1,
+          "estimated": 7382,
+          "prompt_tokens": 4291,
+          "estimate_error": 1.72
+        },
+        {
+          "step": 2,
+          "estimated": 7913,
+          "prompt_tokens": 4372,
+          "estimate_error": 1.81
+        }
+      ]
+    },
+    {
+      "task": 4,
+      "reason": "done",
+      "exit": 0,
+      "wall_ms": 10044,
+      "steps": 2,
+      "tool_calls": 1,
+      "tool_errors": 0,
+      "files": [
+        "README.md",
+        "keep.txt"
+      ],
+      "requests": [
+        {
+          "step": 1,
+          "estimated": 7440,
+          "prompt_tokens": 4298,
+          "estimate_error": 1.731
+        },
+        {
+          "step": 2,
+          "estimated": 7944,
+          "prompt_tokens": 4374,
+          "estimate_error": 1.816
+        }
+      ]
+    },
+    {
+      "task": 5,
+      "reason": "done",
+      "exit": 0,
+      "wall_ms": 17397,
+      "steps": 3,
+      "tool_calls": 2,
+      "tool_errors": 0,
+      "files": [
+        "a.txt",
+        "b.txt",
+        "c.md",
+        "d.js",
+        "e.json"
+      ],
+      "requests": [
+        {
+          "step": 1,
+          "estimated": 7388,
+          "prompt_tokens": 4296,
+          "estimate_error": 1.72
+        },
+        {
+          "step": 2,
+          "estimated": 8108,
+          "prompt_tokens": 4405,
+          "estimate_error": 1.841
+        },
+        {
+          "step": 3,
+          "estimated": 8959,
+          "prompt_tokens": 4624,
+          "estimate_error": 1.938
+        }
+      ]
+    }
+  ]
+}

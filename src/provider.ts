@@ -18,7 +18,9 @@ export class ProviderError extends Error {
   }
 }
 
-export type Reply = Pick<Completion, 'content' | 'tool_calls' | 'finish_reason' | 'usage' | 'native'>;
+// stream_end: 'done' when the wire's end marker arrived (OpenAI 'data: [DONE]', Anthropic message_stop), 'eof' when the body just ended.
+export type StreamEnd = 'done' | 'eof';
+export type Reply = Pick<Completion, 'content' | 'tool_calls' | 'finish_reason' | 'usage' | 'native' | 'stream_end'>;
 
 // One wire protocol = how to build the request and how to fold the SSE stream into one reply.
 export type Wire = {
@@ -27,25 +29,48 @@ export type Wire = {
   headers(apiKey: string): Record<string, string>;
   body(config: Config, messages: Message[], tools: ToolSchema[]): unknown;
   // onText: every visible text piece. tick: first output of any other kind (tool arguments, thinking).
-  read(events: AsyncIterable<any>, onText: (text: string) => void, tick: () => void): Promise<Reply>;
+  // ended: after the events are consumed, whether 'data: [DONE]' arrived. A reply without stream_end gets this value.
+  read(events: AsyncIterable<any>, onText: (text: string) => void, tick: () => void, ended: () => StreamEnd): Promise<Reply>;
 };
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-// Yields the JSON of every `data:` line. {stream:true} keeps a multi-byte Persian character split across chunks intact.
-async function* sse(body: ReadableStream<Uint8Array>): AsyncGenerator<any> {
+/**
+ * Yields the JSON of every `data:` line; '[DONE]' sets state.done instead. Lines end with \n, \r\n, or \r, and a last line
+ * without a newline is still parsed at end of stream. {stream:true} keeps a multi-byte Persian character split across chunks intact.
+ */
+async function* sse(body: ReadableStream<Uint8Array>, state: { done: boolean }): AsyncGenerator<any> {
   const decoder = new TextDecoder();
   let buffer = '';
+  const lines = function* (text: string) {
+    for (const line of text.split(/\r\n|\r|\n/)) {
+      const data = line.startsWith('data:') ? line.slice(5).trim() : '';
+      if (data === '[DONE]') state.done = true;
+      else if (data) yield JSON.parse(data);
+    }
+  };
   for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
     buffer += decoder.decode(chunk, { stream: true });
-    const lines = buffer.split('\n');
-    buffer = lines.pop()!;
-    for (const line of lines) {
-      const data = line.startsWith('data:') ? line.slice(5).trim() : '';
-      if (data && data !== '[DONE]') yield JSON.parse(data);
-    }
+    // A trailing \r may be the first half of \r\n: keep it buffered until the next chunk.
+    const cut = Math.max(buffer.lastIndexOf('\n'), buffer.endsWith('\r') ? -1 : buffer.lastIndexOf('\r'));
+    if (cut < 0) continue;
+    yield* lines(buffer.slice(0, cut));
+    buffer = buffer.slice(cut + 1);
   }
+  yield* lines(buffer + decoder.decode());
 }
+
+/** A complete tool call: non-empty id and name, arguments that parse as a JSON object. */
+export function wellFormed(call: { id: string; name: string; arguments: string }): boolean {
+  if (!call.id || !call.name) return false;
+  try {
+    const v = JSON.parse(call.arguments);
+    return !!v && typeof v === 'object' && !Array.isArray(v);
+  } catch { return false; }
+}
+/** Finish reason for a stream that ended cleanly but never stated one: valid tool calls, or text alone; anything else stays cut off. */
+export const inferFinish = (content: string, calls: { id: string; name: string; arguments: string }[]) =>
+  calls.length ? (calls.every(wellFormed) ? 'tool_calls' : 'incomplete') : content ? 'stop' : 'incomplete';
 
 // Reads an error body only up to about `max` characters, so a hostile or broken server cannot exhaust memory.
 async function head(res: Response, max: number): Promise<string> {
@@ -74,6 +99,8 @@ export class HttpProvider implements Provider {
   private keySource: string | (() => Promise<string>);
   private keyValue?: Promise<string>;
   private retryBaseMs: number;
+  // Tokens per estimated wire byte, learned once from the first reply that reports prompt_tokens. Undefined: raw bytes.
+  private ratio: number | undefined;
 
   // A function key is resolved on first use, so a key store is opened only when this provider makes a request.
   constructor(wire: Wire, config: Config, apiKey: string | (() => Promise<string>), retryBaseMs = 1000) {
@@ -142,20 +169,18 @@ export class HttpProvider implements Provider {
   async fitContext(messages: Message[], tools: ToolSchema[], currentTurnStart: number, onUsage?: (usage: ContextUsage) => void, signal?: AbortSignal): Promise<Message[]> {
     const budget = this.inputBudget;
     if (budget === undefined) return messages;
-    // ponytail: conservative wire bytes, not a tokenizer. Use provider token counts when available.
+    // ponytail: wire bytes scaled by one ratio per session (first reported prompt_tokens / bytes, plus 10%), never above raw bytes.
+    // Not a tokenizer: the ratio is fixed after the first reply. Upgrade: refresh it per reply or count tokens per model.
+    const ratio = this.ratio;
+    const applied = ratio !== undefined && ratio * 1.1 < 1;
     const estimate = (candidate: Message[], schemas: ToolSchema[]) => {
-      let imageCost = 0;
-      const sized = candidate.map((m): Message => {
-        if (m.role !== 'user' || m.attachment?.kind !== 'image') return m;
-        // ponytail: fixed image allowance; use model-specific image token counts when available.
-        imageCost += 1600;
-        return { ...m, attachment: { ...m.attachment, data: '' } };
-      });
-      return Buffer.byteLength(JSON.stringify(this.body(sized, schemas))) + CONTEXT_FRAME_BYTES * (candidate.length + schemas.length + 1) + imageCost;
+      const raw = this.wireBytes(candidate, schemas);
+      return applied ? Math.min(raw, Math.ceil(raw * ratio * 1.1)) : raw;
     };
+    const report = (usage: ContextUsage) => onUsage?.(applied ? { ...usage, calibrated: true } : usage);
     const full = estimate(messages, tools);
     const unchanged = (compaction?: ContextUsage['compaction']) => {
-      onUsage?.({ estimated: full, budget, ...(compaction && { compaction }) });
+      report({ estimated: full, budget, ...(compaction && { compaction }) });
       return messages;
     };
     // Leave more headroom on small windows. Scale from 55% at 4K to 70% at 8K.
@@ -199,7 +224,7 @@ export class HttpProvider implements Provider {
       let fitted = [...system, ...tail];
       let estimated = estimate(fitted, tools);
       if (estimated > budget) {
-        onUsage?.({ estimated, budget, compaction: 'failed' });
+        report({ estimated, budget, compaction: 'failed' });
         throw new Error('Current turn and tool schemas exceed model context budget');
       }
       // ponytail: keep recent history without another model call; add caching if repeated summaries cost too much.
@@ -211,7 +236,7 @@ export class HttpProvider implements Provider {
         fitted = candidate;
         estimated = size;
       }
-      onUsage?.({ estimated, budget, compaction: 'trimmed' });
+      report({ estimated, budget, compaction: 'trimmed' });
       return fitted;
     };
     const hasSummary = older.length > 0 && this.summaries.has(older[0]);
@@ -226,7 +251,7 @@ export class HttpProvider implements Provider {
       const fitted = [...keep, ...trimActive(keep, budget)];
       const estimated = estimate(fitted, tools);
       if (estimated > budget) return fallback();
-      onUsage?.({ estimated, budget, compaction: 'trimmed' });
+      report({ estimated, budget, compaction: 'trimmed' });
       return fitted;
     }
     if (estimate([...system, ...active], tools) > budget) {
@@ -250,7 +275,7 @@ export class HttpProvider implements Provider {
     const transcript = Array.from(older.slice(start, cut).map((m) => JSON.stringify(m.role === 'assistant' ? { ...m, native: undefined }
       : m.role === 'user' && m.attachment?.kind === 'image' ? { ...m, attachment: { kind: 'image', name: m.attachment.name } } : m)).join('\n'));
     let summary = hasSummary ? older[0].content.slice(label.length) : '';
-    onUsage?.({ estimated: full, budget, compaction: 'running' });
+    report({ estimated: full, budget, compaction: 'running' });
     try {
       let offset = 0;
       do {
@@ -289,15 +314,31 @@ export class HttpProvider implements Provider {
     const estimated = estimate(fitted, tools);
     if (estimated > budget) return full <= budget ? unchanged('failed') : fallback();
     this.summaries.add(compacted);
-    onUsage?.({ estimated, budget, ...(tail !== originalActive && { compaction: 'trimmed' }) });
+    report({ estimated, budget, ...(tail !== originalActive && { compaction: 'trimmed' }) });
     return fitted;
   }
 
+  /** Conservative request size in bytes: the wire body, a fixed frame per message and schema, and a fixed image allowance. */
+  private wireBytes(messages: Message[], tools: ToolSchema[]): number {
+    let imageCost = 0;
+    const sized = messages.map((m): Message => {
+      if (m.role !== 'user' || m.attachment?.kind !== 'image') return m;
+      // ponytail: fixed image allowance; use model-specific image token counts when available.
+      imageCost += 1600;
+      return { ...m, attachment: { ...m.attachment, data: '' } };
+    });
+    return Buffer.byteLength(JSON.stringify(this.body(sized, tools))) + CONTEXT_FRAME_BYTES * (messages.length + tools.length + 1) + imageCost;
+  }
+
   async complete(messages: Message[], tools: ToolSchema[], onDelta: (t: string) => void, signal?: AbortSignal): Promise<Completion> {
+    // Sized only while nothing is learned and fitting is active, so later requests pay nothing extra.
+    const bytes = this.ratio === undefined && this.inputBudget !== undefined ? this.wireBytes(messages, tools) : 0;
     for (let attempt = 1; ; attempt++) {
       let streamed = false;
       try {
         const c = await this.once(messages, tools, (t) => { streamed = true; onDelta(t); }, signal);
+        const tokens = c.usage?.prompt_tokens;
+        if (bytes > 0 && this.ratio === undefined && typeof tokens === 'number' && tokens > 0) this.ratio = Math.min(1, Math.max(0.2, tokens / bytes));
         return { ...c, attempts: attempt };
       } catch (e) {
         // Never retry after text reached the user (it would print twice) or after the user cancelled.
@@ -332,8 +373,10 @@ export class HttpProvider implements Provider {
     let ttft: number | null = null;
     const tick = () => { ttft ??= Date.now() - started; };
     try {
-      const reply = await this.wire.read(sse(res.body), (t) => { tick(); onDelta(t); }, tick);
-      return { ...reply, ttft_ms: ttft };
+      const state = { done: false };
+      const ended = (): StreamEnd => (state.done ? 'done' : 'eof');
+      const reply = await this.wire.read(sse(res.body, state), (t) => { tick(); onDelta(t); }, tick, ended);
+      return { ...reply, stream_end: reply.stream_end ?? ended(), ttft_ms: ttft };
     } catch (e) {
       throw e instanceof ProviderError ? e : new ProviderError(0, `stream: ${message(e)}`);
     }

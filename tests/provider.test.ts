@@ -104,3 +104,68 @@ test('provider: retries 500, never retries 401, and a cut stream is "incomplete"
     assert.equal(c.finish_reason, 'incomplete');
   });
 });
+
+// One raw body per request; returns the completion.
+async function reply(body: string | Buffer, wire = openai) {
+  let out: Awaited<ReturnType<HttpProvider['complete']>> | undefined;
+  await withServer((res) => void res.writeHead(200, { 'content-type': 'text/event-stream' }).end(body), async (baseUrl) => {
+    out = await new HttpProvider(wire, { ...DEFAULTS, base_url: baseUrl, model: 'm' }, 'k', 1).complete([], [], () => {});
+  });
+  return out!;
+}
+const DONE = 'data: [DONE]\n\n';
+const call = (id: string, name: string, args: string) => delta({ tool_calls: [{ index: 0, id, function: { name, arguments: args } }] });
+
+test('provider: stream end — a last line without newline, [DONE] without finish_reason, EOF, and CRLF framing', async () => {
+  // The final finish_reason chunk has no trailing newline.
+  const last = await reply(delta({ content: 'hi' }) + `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}`);
+  assert.deepEqual([last.content, last.finish_reason, last.stream_end], ['hi', 'stop', 'eof']);
+
+  const text = await reply(delta({ content: 'done' }) + DONE);
+  assert.deepEqual([text.finish_reason, text.stream_end], ['stop', 'done']);
+
+  const tool = await reply(call('c1', 'read_file', '{"path":"a"}') + DONE);
+  assert.deepEqual([tool.finish_reason, tool.tool_calls], ['tool_calls', [{ id: 'c1', name: 'read_file', arguments: '{"path":"a"}' }]]);
+  for (const bad of [call('c1', 'read_file', '{"path":'), call('c1', 'read_file', '[1]'), call('', 'read_file', '{}'), call('c1', '', '{}')])
+    assert.equal((await reply(delta({ content: 'x' }) + bad + DONE)).finish_reason, 'incomplete', bad);
+  assert.equal((await reply(DONE)).finish_reason, 'incomplete', 'nothing at all');
+
+  const cut = await reply(delta({ content: 'half' }));
+  assert.deepEqual([cut.finish_reason, cut.stream_end], ['incomplete', 'eof']);
+
+  const crlf = (delta({ content: 'a' }) + delta({ content: 'b' }, 'stop') + DONE).replaceAll('\n', '\r\n');
+  const r = await reply(crlf);
+  assert.deepEqual([r.content, r.finish_reason, r.stream_end], ['ab', 'stop', 'done']);
+  const cr = await reply((delta({ content: 'c' }) + DONE).replaceAll('\n', '\r'));
+  assert.deepEqual([cr.content, cr.finish_reason], ['c', 'stop']);
+
+  // \r\n split across chunks: the \r is held until the next chunk.
+  await withServer(async (res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: 'z' }, finish_reason: 'stop' }] })}\r`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    res.end('\n\r\n' + DONE);
+  }, async (baseUrl) => {
+    const c = await make(baseUrl).complete([], [], () => {});
+    assert.deepEqual([c.content, c.finish_reason, c.stream_end], ['z', 'stop', 'done']);
+  });
+
+  await withServer((res) => void res.writeHead(200, { 'content-type': 'text/event-stream' }).end('data: {not json\n\n'), async (baseUrl) => {
+    await assert.rejects(make(baseUrl, { max_attempts: 1 }).complete([], [], () => {}), (e: unknown) => e instanceof ProviderError && /^stream:/.test(e.message));
+  });
+});
+
+test('provider: an Anthropic stream with message_stop but no stop_reason is complete', async () => {
+  const { anthropic } = await import('../src/anthropic.ts');
+  const ev = (o: { type: string } & Record<string, unknown>) => `event: ${o.type}\ndata: ${JSON.stringify(o)}\n\n`;
+  const text = ev({ type: 'message_start', message: { usage: { input_tokens: 1, output_tokens: 1 } } }) +
+    ev({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }) +
+    ev({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hi' } }) + ev({ type: 'content_block_stop', index: 0 });
+  const stopped = await reply(text + ev({ type: 'message_stop' }), anthropic);
+  assert.deepEqual([stopped.content, stopped.finish_reason, stopped.stream_end], ['hi', 'stop', 'done']);
+  const tool = ev({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_1', name: 'file_system', input: {} } }) +
+    ev({ type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"operation":"list_dir","path":"."}' } }) + ev({ type: 'content_block_stop', index: 1 });
+  assert.equal((await reply(text + tool + ev({ type: 'message_stop' }), anthropic)).finish_reason, 'tool_calls');
+  const cut = await reply(text, anthropic);
+  assert.deepEqual([cut.finish_reason, cut.stream_end], ['incomplete', 'eof']);
+});
