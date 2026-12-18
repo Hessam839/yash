@@ -141,7 +141,8 @@ test('secrets: failed initial rename does not cache an unwritten master', async 
   assert.equal(await s.open().get('A_KEY'), SECRET);
 });
 
-test('secrets: real DPAPI round-trip', { skip: process.platform !== 'win32' }, async () => {
+// Real OS integration: run on Windows desktops; hosted CI runners time out on CurrentUser DPAPI (the fake protector covers the logic).
+test('secrets: real DPAPI round-trip', { skip: process.platform !== 'win32' || !!process.env.GITHUB_ACTIONS }, async () => {
   const key = randomBytes(32);
   const blob = await PROTECTORS.dpapi.create(key);
   assert.ok(blob && !blob.includes(key.toString('base64')));

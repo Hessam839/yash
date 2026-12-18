@@ -272,8 +272,13 @@ function shell({ command }: { command: string }, ctx: ToolCtx, capture?: (output
   if (command.length > max_command_chars) throw new Error(`command longer than ${max_command_chars} chars; write a script file instead`);
   const win = SHELL === 'cmd.exe';
   const shellPath = win && process.env.SystemRoot ? resolve(process.env.SystemRoot, 'System32', SHELL) : SHELL;
-  // chcp 65001 makes cmd.exe builtins emit UTF-8 so Persian output survives.
-  return runProcess(win ? `chcp 65001>nul && ${command}` : command, [], shellPath, ctx, undefined, capture);
+  if (!win) return runProcess(command, [], shellPath, ctx, undefined, capture);
+  // cmd.exe reads the console code page once per command line, so 'chcp 65001 && echo ...' on one line still writes the old code
+  // page. An outer cmd switches to UTF-8, then a fresh inner cmd parses the command exactly once: it arrives through an
+  // environment variable and delayed expansion, which the outer never parses, so quoting, &, |, and % behave as before.
+  // ponytail: needs a console; without one (some CI runners) cmd builtins still use the ANSI code page. Upgrade: cmd /u per builtin.
+  return runProcess(shellPath, ['/d', '/v:on', '/s', '/c', `"chcp 65001>nul & "${shellPath}" /d /s /c "!YASH_RUN_SHELL!""`], false, ctx, undefined, capture,
+    false, { env: { YASH_RUN_SHELL: command }, verbatim: true });
 }
 
 function runNode({ code }: { code: string }, ctx: ToolCtx): Promise<Out> {
@@ -285,10 +290,11 @@ function runNode({ code }: { code: string }, ctx: ToolCtx): Promise<Out> {
   return runProcess(node, ['--input-type=commonjs', '-'], false, ctx, code);
 }
 
-export function runProcess(command: string, args: string[], shell: string | false, ctx: Pick<ToolCtx, 'cwd' | 'config' | 'signal'>, input?: string, capture?: (output: string) => void, stdoutOnly = false): Promise<Out> {
+export function runProcess(command: string, args: string[], shell: string | false, ctx: Pick<ToolCtx, 'cwd' | 'config' | 'signal'>, input?: string, capture?: (output: string) => void, stdoutOnly = false,
+  extra: { env?: Record<string, string>; verbatim?: boolean } = {}): Promise<Out> {
   const { max_output_chars, max_stream_chars, shell_timeout_ms } = ctx.config;
   return new Promise((done) => {
-    const child = spawn(command, args, { cwd: ctx.cwd, shell, env: scrubbedEnv(), windowsHide: true,
+    const child = spawn(command, args, { cwd: ctx.cwd, shell, env: { ...scrubbedEnv(), ...extra.env }, windowsHide: true, windowsVerbatimArguments: extra.verbatim,
       detached: process.platform !== 'win32', stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     let out = '';
     let seen = 0; // chars produced, including those dropped: lets a reviewer tell "not shown" from "not stored"
