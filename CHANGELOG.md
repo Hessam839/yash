@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.1
+
+- **`run_shell` on Windows:** Persian and other non-ASCII output from `cmd.exe` builtins (such as `echo`) is no longer turned into `????` on systems whose console code page is not UTF-8. `cmd.exe` reads the code page once per command line, so the old `chcp 65001 && <command>` never applied to the command itself. An outer `cmd` now switches to UTF-8 and a fresh inner `cmd` runs the command; quoting, `&`, `|`, `%`, and exit codes behave as before. Without a console, builtins still use the system code page.
+- **CI:** the Windows job is green. The real DPAPI key-store test is skipped on hosted GitHub runners, where CurrentUser DPAPI does not answer; it still runs on Windows desktops, and the fake protector covers the logic. Linux and macOS jobs run but are non-blocking: some web-search, registration, and memory tests still fail there (those platforms remain unverified).
+
 ## 1.5.0
 
 - **Key-store redaction:** at the start of `run` and `chat`, every value in the encrypted key store is added to exact-value redaction, so a stored key never reaches the event log even if this run never uses it. Only when `secrets.json` exists, so env-only setups start no OS tool. Pattern redaction stays as the fallback.

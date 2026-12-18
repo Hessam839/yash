@@ -6,9 +6,9 @@ YASH یک هارنس تک‌عامل خط فرمان است: حلقهٔ «مدل
 
 ## نسخه‌ها
 
-آخرین نسخهٔ منتشرشده [YASH v1.3.0](https://github.com/Hessam839/yash/releases/tag/v1.3.0) است. برای Windows 10 یا جدیدتر (x64)، [نصب‌کننده](https://github.com/Hessam839/yash/releases/download/v1.3.0/YASH-1.3.0-windows-x64-setup.exe) و [چک‌سام SHA-256](https://github.com/Hessam839/yash/releases/download/v1.3.0/SHA256SUMS.txt) را بگیرید. نصب‌کننده امضای دیجیتال ندارد، برای کاربر جاری نصب می‌شود و Node.js v26.7.0 را همراه دارد. مسیر پیش‌فرض `%LOCALAPPDATA%\Programs\YASH` است. حذف از بخش Apps ویندوز انجام می‌شود.
+آخرین نسخهٔ منتشرشده [YASH v1.5.1](https://github.com/Hessam839/yash/releases/tag/v1.5.1) است. برای Windows 10 یا جدیدتر (x64)، [نصب‌کننده](https://github.com/Hessam839/yash/releases/download/v1.5.1/YASH-1.5.1-windows-x64-setup.exe) را بگیرید؛ چک‌سام SHA-256 در یادداشت انتشار آمده است. نصب‌کننده امضای دیجیتال ندارد، برای کاربر جاری نصب می‌شود و Node.js v26.7.0 را همراه دارد. مسیر پیش‌فرض `%LOCALAPPDATA%\Programs\YASH` است. حذف از بخش Apps ویندوز انجام می‌شود.
 
-نسخهٔ کد منبع در [`package.json`](package.json) ثبت شده است. تغییرات این نسخه در [CHANGELOG.md](CHANGELOG.md#130) آمده‌اند. برای ساخت نصب‌کنندهٔ محلی، [راهنمای توسعه](docs/development.md) را ببینید.
+نسخهٔ کد منبع در [`package.json`](package.json) ثبت شده است. تغییرات این نسخه در [CHANGELOG.md](CHANGELOG.md#151) آمده‌اند. برای ساخت نصب‌کنندهٔ محلی، [راهنمای توسعه](docs/development.md) را ببینید.
 
 برای کد منبع، [Node.js v26.7.0](https://nodejs.org/) را نصب و اجرا کنید:
 
@@ -25,7 +25,7 @@ npm link
 
 در TUI، `/commands` یا تایپ `/` منوی فرمان را باز می‌کند. برای فیلتر، چند حرف از ابتدای نام فرمان را بعد از `/` بنویسید (مثلاً `/mo`). با ↑/↓ گزینه را انتخاب کنید و Tab را بزنید تا فقط به پیش‌نویس افزوده شود؛ Tab فرمان را اجرا نمی‌کند. برای فرمان پارامتردار، متن را کامل کنید و سپس Enter بزنید. Enter هنگام باز بودن منو همچنان فرمان برجسته را اجرا می‌کند. فرمان ناشناخته مانند `/missing` پاسخ محلی می‌دهد؛ برای فرستادن متن آغازشونده با slash به مدل، آن را با `//` شروع کنید (مثلاً `//missing`). راهنمای کامل در [مرجع YASH](docs/reference.md) است. نشست‌ها خودکار در SQLite ذخیره می‌شوند.
 
-اندازه‌گیری‌های اجرا روی دو پروتکل در [یافته‌های پژوهشی](docs/research/yash-findings.md) ثبت شده‌اند. Linux و macOS در این انتشار تأیید نشده‌اند.
+اندازه‌گیری‌های اجرا روی دو پروتکل در [یافته‌های پژوهشی](docs/research/yash-findings.md) ثبت شده‌اند. Linux و macOS در این انتشار تأیید نشده‌اند. CI در GitHub Actions روی Windows اجباری است و روی Linux و macOS فقط گزارش می‌دهد (برخی تست‌ها آنجا هنوز شکست می‌خورند).
 
 - کد در `src/` و تست‌ها در `tests/`.
 - نمونهٔ اجرای بدون مدل: [`examples/demo.script.json`](examples/demo.script.json).
@@ -176,7 +176,7 @@ There is no setting to turn it off; for a gateway that rejects `cache_control`, 
 
 ### Full-screen chat modes
 
-Modes are available on the release branch but not in the published v1.3.0 installer. Press **Ctrl+]** while idle to cycle **Build**, **Plan**, **Research**, and **Conversation**. The bottom line shows the current mode.
+Press **Ctrl+]** while idle to cycle **Build**, **Plan**, **Research**, and **Conversation**. The bottom line shows the current mode.
 
 Press **Ctrl+P** to cycle personas: **Balanced** (default, no extra guidance), **Analytical** (tradeoffs), **Creative** (alternatives), **Detail-oriented** (edge cases), and **Concise** (essentials). The bottom line shows the active persona. It guides style only, applies from the next turn, and is saved per workspace.
 

@@ -10,7 +10,10 @@ npm ci               # نصب وابستگی‌های قفل‌شدهٔ توسع
 npm test             # Node tests with isolated home
 npm run test:bun     # Bun tests with isolated home
 npm run typecheck    # tsc --noEmit
+npm run bench -- --offline   # five benchmark tasks with scripted replies (no key)
 ```
+
+CI (`.github/workflows/ci.yml`) runs these steps plus `npm run smoke` on every push and pull request: Windows must pass, Linux and macOS are non-blocking. The real DPAPI test is skipped on hosted runners. `npm run bench` without `--offline` uses the configured provider; `--context <tokens>` sets a context window so the estimate is logged, and `--out <file>` saves the JSON (see [v1.5-baseline.json](research/runs/v1.5-baseline.json)).
 
 ## ساخت نصب‌کنندهٔ Windows
 
