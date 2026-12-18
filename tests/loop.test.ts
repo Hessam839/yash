@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -199,6 +199,47 @@ test('loop: runtime paths, CLI inventory and live settings reach the model witho
   assert.deepEqual(s.store.events(s.sessionId)[0].payload, persistedSystem);
 });
 
+test('loop: persona guidance is per turn, in memory only, and invalid ids fall back to Balanced', async () => {
+  const s = setup([{ tool_calls: [readA] }, ...Array.from({ length: 5 }, () => ({ content: 'STATUS: DONE' }))]);
+  writeFileSync(join(s.cwd, 'a.txt'), 'x');
+  const stored = structuredClone(s.store.events(s.sessionId)[0].payload);
+  const system = (i: number) => s.provider.requests[i][0].content as string;
+  try {
+    await runTurn(s.opts, 'default');
+    assert.doesNotMatch(system(0), /Persona:/);
+    s.store.setPersona('Concise');
+    await runTurn(s.opts, 'concise');
+    assert.equal(system(2).match(/Persona:/g)?.length, 1);
+    assert.match(system(2), /Persona: Concise\./);
+    s.store.setPersona('Creative');
+    await runTurn(s.opts, 'creative');
+    assert.match(system(3), /Persona: Creative\./);
+    assert.doesNotMatch(system(3), /Concise/);
+    s.store.setPersona('nonsense');
+    await runTurn(s.opts, 'invalid');
+    assert.doesNotMatch(system(4), /Persona:/);
+    s.store.setPersona('Balanced');
+    await runTurn(s.opts, 'balanced');
+    assert.doesNotMatch(system(5), /Persona:/);
+    assert.deepEqual(s.store.events(s.sessionId)[0].payload, stored);
+    assert.ok(!JSON.stringify(s.store.events(s.sessionId)).includes('Persona:'));
+    assert.equal(s.store.persona(), 'Balanced');
+  } finally { s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
+});
+
+test('loop: a persona change mid-turn waits for the next turn', async () => {
+  const s = setup([{ tool_calls: [readA] }, { content: 'STATUS: DONE' }, { content: 'STATUS: DONE' }]);
+  writeFileSync(join(s.cwd, 'a.txt'), 'x');
+  const complete = s.provider.complete.bind(s.provider);
+  s.provider.complete = (messages, tools, delta) => { s.store.setPersona('Analytical'); return complete(messages, tools, delta); };
+  try {
+    await runTurn(s.opts, 'one');
+    assert.ok(s.provider.requests.slice(0, 2).every((r) => !(r[0].content as string).includes('Persona:')));
+    await runTurn(s.opts, 'two');
+    assert.match(s.provider.requests[2][0].content as string, /Persona: Analytical\./);
+  } finally { s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
+});
+
 test('loop: the system message names the real shell', () => {
   const s = setup([]);
   const shell = process.platform === 'win32' ? 'cmd.exe (PATH may contain Unix tools such as find; prefer PowerShell or node for scripting)' : '/bin/sh';
@@ -388,4 +429,109 @@ test('loop: after a crash, an interrupted tool is recorded as UNKNOWN and nothin
 
   assert.equal((await runTurn(s.opts, 'ادامه')).reason, 'done');
   assert.deepEqual(s.provider.requests[0].map((m) => m.role), ['system', 'user', 'assistant', 'tool', 'tool', 'user']);
+});
+
+// Records the tool schemas of each request (ScriptedProvider keeps only messages).
+function captureTools(provider: ScriptedProvider) {
+  const seen: any[][] = [];
+  const complete = provider.complete.bind(provider);
+  provider.complete = (messages: Parameters<typeof complete>[0], tools: Parameters<typeof complete>[1], onDelta: Parameters<typeof complete>[2]) => {
+    seen.push(structuredClone(tools));
+    return complete(messages, tools, onDelta);
+  };
+  return seen;
+}
+
+test('loop: Research exposes reads, Markdown writes, scripts, web search, and ask_user only', async () => {
+  const fsCall = (operation: string, path: string, extra: object = {}) => call('file_system', { operation, path, ...extra });
+  const write = (path: string, content = 'new') => fsCall('write_file', path, { content });
+  const s = setup([
+    { tool_calls: [write('notes.md', '# notes'), write('docs/x.MARKDOWN', 'deep'), write('a.ts'), write('notes.md.txt'), write('notes.md:evil'),
+      write('notes.md.'), write('notes.md '), write('link.md'), write('hard.md', 'replaced'), write('.yash/x.md'), write('.git/x.md')] },
+    { tool_calls: [fsCall('edit_file', 'hard.md', { old_text: 'orig', new_text: 'x' }), fsCall('apply_patch', 'hard.md', { patch: '[]' }),
+      call('load_capabilities', { capabilities: ['edit_file'] }), call('code_mode', { code: '[]' }), call('update_memory', { scope: 'project', note: 'x' }),
+      call('knowledge_memory', { operation: 'read', scope: 'project', kind: 'memory' }), call('git_diff', {}), call('run_checks', { operation: 'output' }),
+      call('list_capabilities', {}), call('ext_tool', {}), fsCall('read_file', 'hard.md')] },
+    { content: 'STATUS: DONE' },
+  ], { mode: 'Research', config: { ...DEFAULTS, approval: 'allow' } });
+  const sent = captureTools(s.provider);
+  writeFileSync(join(s.cwd, 'target.ts'), 'code');
+  writeFileSync(join(s.cwd, 'partner.txt'), 'orig');
+  linkSync(join(s.cwd, 'partner.txt'), join(s.cwd, 'hard.md'));
+  let fileLinks = true;
+  try { symlinkSync(join(s.cwd, 'target.ts'), join(s.cwd, 'link.md'), 'file'); } catch { fileLinks = false; }
+  const before = readdirSync(s.cwd).sort();
+  assert.equal((await runTurn(s.opts, 'research')).reason, 'done');
+  assert.deepEqual(s.store.events(s.sessionId).find((e) => e.type === 'request/header')!.payload.tools, ['file_system', 'run_shell', 'run_node', 'web_search', 'web_fetch', 'ask_user']);
+  const fsSchema = sent[0].find((t) => t.name === 'file_system');
+  assert.deepEqual(fsSchema.parameters.properties.operation.enum, ['read_file', 'list_dir', 'find', 'code_lookup', 'write_file']);
+  assert.match(fsSchema.description, /limited to \.md\/\.markdown/);
+  const results = s.store.events(s.sessionId).filter((e) => e.type === 'tool/result').map((e) => [!e.payload.is_error, e.payload.content]);
+  assert.deepEqual(results.slice(0, 11).map(([ok]) => ok), [true, true, false, false, false, false, false, !fileLinks, true, false, false]);
+  for (const [, content] of results.slice(2, 7)) assert.match(content, /Research mode can only write \.md or \.markdown files/);
+  // Without file-symlink privilege (Windows), link.md is an ordinary new file and the write is allowed.
+  if (fileLinks) assert.match(results[7][1], /resolved target is not Markdown/);
+  assert.deepEqual(results.slice(11, 21).map(([ok, content]) => ok || content), Array(10).fill('Tool call blocked in Research mode.'));
+  assert.deepEqual(results[21], [true, 'replaced']);
+  assert.equal(readFileSync(join(s.cwd, 'notes.md'), 'utf8'), '# notes');
+  assert.equal(readFileSync(join(s.cwd, 'docs', 'x.MARKDOWN'), 'utf8'), 'deep');
+  assert.equal(readFileSync(join(s.cwd, 'partner.txt'), 'utf8'), 'orig', 'hard-link partner unchanged');
+  assert.equal(readFileSync(join(s.cwd, 'target.ts'), 'utf8'), 'code');
+  assert.deepEqual(readdirSync(s.cwd).sort(), [...before, 'docs', 'notes.md', ...(fileLinks ? [] : ['link.md'])].sort(), 'rejected writes created nothing');
+});
+
+test('loop: Research run_shell under allow invokes approver and denial runs nothing', async () => {
+  const command = process.platform === 'win32' ? 'echo ran>marker.txt' : 'echo ran > marker.txt';
+  let approvals = 0;
+  const s = setup([{ tool_calls: [call('run_shell', { command })] }, { content: 'STATUS: DONE' }], {
+    mode: 'Research', config: { ...DEFAULTS, approval: 'allow' }, approve: async () => { approvals++; return 'rejected'; },
+  });
+  try {
+    assert.equal((await runTurn(s.opts, 'shell')).reason, 'done');
+    assert.equal(approvals, 1);
+    assert.equal(s.last('tool/result').meta.approval, 'rejected');
+    assert.equal(existsSync(join(s.cwd, 'marker.txt')), false);
+  } finally { s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
+});
+
+test('loop: Research scripts require approval even under allow; Build retains automatic allow', async () => {
+  const script = call('run_node', { code: "require('fs').writeFileSync(require('path').join(process.cwd(),'marker.txt'),'ran')" });
+  for (const [mode, approval, decision, expected] of [
+    ['Research', 'allow', 'rejected', 'rejected'],
+    ['Research', 'disable', 'allowed', 'rejected'],
+    ['Research', 'allow', 'unavailable', 'unavailable'],
+    ['Build', 'allow', 'rejected', 'automatic'],
+  ] as const) {
+    const calls: string[] = [];
+    const s = setup(mode === 'Build' ? [{ tool_calls: [call('load_capabilities', { capabilities: ['run_node'] })] }, { tool_calls: [script] }, { content: 'STATUS: DONE' }] : [{ tool_calls: [script] }, { content: 'STATUS: DONE' }], {
+      mode, config: { ...DEFAULTS, approval }, approve: async (name) => { calls.push(name); return decision; },
+    });
+    try {
+      assert.equal((await runTurn(s.opts, 'script')).reason, 'done');
+      const result = s.last('tool/result');
+      assert.equal(result.meta.approval, expected === 'automatic' ? 'allowed' : expected);
+      assert.deepEqual(calls, approval === 'disable' || mode === 'Build' ? [] : ['run_node']);
+      assert.equal(existsSync(join(s.cwd, 'marker.txt')), mode === 'Build');
+    } finally { s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
+  }
+});
+
+test('loop: Plan still writes only PLAN.json; the internal read-only Research keeps the old tool set', async () => {
+  const write = (path: string) => call('file_system', { operation: 'write_file', path, content: '{}' });
+  const plan = setup([{ tool_calls: [write('notes.md'), write('PLAN.json')] }, { content: 'STATUS: DONE' }], { mode: 'Plan', config: { ...DEFAULTS, approval: 'allow' } });
+  const planSent = captureTools(plan.provider);
+  assert.equal((await runTurn(plan.opts, 'plan')).reason, 'done');
+  assert.deepEqual(plan.store.events(plan.sessionId).filter((e) => e.type === 'tool/result').map((e) => e.payload.is_error), [true, false]);
+  assert.equal(existsSync(join(plan.cwd, 'notes.md')), false);
+  assert.match(planSent[0][0].description, /only create or replace PLAN\.json/);
+  const ro = setup([{ tool_calls: [write('notes.md'), call('run_shell', { command: 'echo hi' }), call('web_fetch', { url: 'http://127.0.0.1:9/' })] }, { content: 'STATUS: DONE' }],
+    { mode: 'Research', readOnlyResearch: true, config: { ...DEFAULTS, approval: 'allow' } });
+  const roSent = captureTools(ro.provider);
+  assert.equal((await runTurn(ro.opts, 'plan')).reason, 'done');
+  assert.deepEqual(ro.store.events(ro.sessionId).find((e) => e.type === 'request/header')!.payload.tools, ['file_system', 'ask_user']);
+  assert.deepEqual(roSent[0][0].parameters.properties.operation.enum, ['read_file', 'list_dir', 'find', 'code_lookup']);
+  assert.match(ro.provider.requests[0][0].content as string, /Investigate the question using available read-only workspace tools/);
+  assert.doesNotMatch(ro.provider.requests[0][0].content as string, /Save findings only as Markdown/);
+  assert.deepEqual(ro.store.events(ro.sessionId).filter((e) => e.type === 'tool/result').map((e) => e.payload.content), ['Tool call blocked in Research mode.', 'Tool call blocked in Research mode.', 'Tool call blocked in Research mode.']);
+  assert.equal(existsSync(join(ro.cwd, 'notes.md')), false);
 });

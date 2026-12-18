@@ -15,8 +15,8 @@ const file = (content: string) => {
 
 test('config: defaults, then the file, then flags; a BOM is tolerated', () => {
   assert.deepEqual(loadConfig(), DEFAULTS);
-  assert.deepEqual(Object.keys(DEFAULTS), ['provider_name', 'api', 'base_url', 'model', 'reasoning_effort', 'lm_studio_base_url', 'lm_studio_provider_name', 'lm_studio_model', 'approval', 'max_tokens', 'max_steps', 'repeat_limit', 'max_output_chars', 'max_stream_chars',
-    'max_file_bytes', 'max_command_chars', 'shell_timeout_ms', 'max_attempts', 'request_timeout_ms', 'registrations', 'model_context_windows']);
+  assert.deepEqual(Object.keys(DEFAULTS), ['provider_name', 'api', 'base_url', 'model', 'reasoning_effort', 'lm_studio_base_url', 'lm_studio_provider_name', 'lm_studio_model', 'approval', 'max_tokens', 'max_steps', 'autopilot_timeout_ms', 'repeat_limit', 'max_output_chars', 'max_stream_chars',
+    'max_file_bytes', 'max_command_chars', 'shell_timeout_ms', 'max_attempts', 'request_timeout_ms', 'registrations', 'model_context_windows', 'web_search_url', 'web_search_fallback', 'duckduckgo_url', 'searxng_url', 'web_search_cli']);
   const path = file('\uFEFF' + JSON.stringify({ provider_name: 'Example Gateway', api: 'anthropic', model: 'مدل', max_steps: 7 }));
   assert.deepEqual(loadConfig(path), { ...DEFAULTS, provider_name: 'Example Gateway', api: 'anthropic', model: 'مدل', max_steps: 7 });
   assert.equal(loadConfig(path, { max_steps: 2 }).max_steps, 2);
@@ -58,4 +58,46 @@ test('config: fail-closed on unknown keys, wrong types and unreadable files', ()
   bad('{"max_steps": ', /cannot read config file/);
   assert.throws(() => loadConfig(join(dir, 'missing.json')), /cannot read config file ".*missing\.json"/);
   assert.throws(() => loadConfig(undefined, { max_steps: NaN }), /"max_steps"/); // --max-steps abc
+});
+
+test('config: web_search_url defaults to Brave, allows loopback http, rejects unsafe URLs', () => {
+  assert.equal(DEFAULTS.web_search_url, 'https://api.search.brave.com/res/v1/web/search');
+  const load = (url: unknown) => loadConfig(file(JSON.stringify({ web_search_url: url }))).web_search_url;
+  for (const ok of ['http://127.0.0.1:8080/search', 'http://localhost/s', 'http://[::1]:9/x', 'https://search.example.org/v1/web'])
+    assert.equal(load(ok), ok);
+  for (const bad of ['http://example.org/search', 'http://127.0.0.1.example.org/x', 'https://user:pass@example.org/s', 'https://user@example.org/s',
+    'https://example.org/s?key=1', 'https://example.org/s?', 'https://example.org/s#frag', 'ftp://127.0.0.1/s', 'not a url', '', 5])
+    assert.throws(() => load(bad), /invalid value for "web_search_url"/, String(bad));
+});
+
+test('config: searxng_url is off by default; allows https, loopback or private-IPv4 http, and rejects the rest', () => {
+  assert.equal(DEFAULTS.searxng_url, '');
+  const load = (url: unknown) => loadConfig(file(JSON.stringify({ searxng_url: url }))).searxng_url;
+  for (const ok of ['', 'http://192.168.60.98:8888/', 'http://10.0.0.5/searx', 'http://172.16.0.1:8080/', 'http://172.31.255.255/', 'http://127.0.0.1:8888/', 'https://searx.example.org/'])
+    assert.equal(load(ok), ok);
+  for (const bad of ['http://searx.lan/', 'http://172.32.0.1/', 'http://192.169.1.1/', 'http://8.8.8.8/', 'http://192.168.60.98.evil.example/',
+    'https://u:p@searx.example.org/', 'http://192.168.60.98:8888/search?format=json', 'http://192.168.60.98:8888/#x', 'ftp://192.168.1.1/', 5])
+    assert.throws(() => load(bad), /invalid value for "searxng_url"/, String(bad));
+  assert.throws(() => loadConfig(file(JSON.stringify({ web_search_url: 'http://192.168.1.1/' }))), /web_search_url/, 'private http stays SearXNG-only');
+});
+
+test('config: web_search_cli is an ordered list of known search CLIs, empty by default', () => {
+  assert.deepEqual(DEFAULTS.web_search_cli, []);
+  const load = (v: unknown) => loadConfig(file(JSON.stringify({ web_search_cli: v }))).web_search_cli;
+  for (const ok of [[], ['ddgr'], ['googler', 'ddgr']]) assert.deepEqual(load(ok), ok);
+  for (const bad of [['curl'], ['ddgr', 'ddgr'], 'ddgr', [1], null, ['/usr/bin/ddgr']])
+    assert.throws(() => load(bad), /invalid value for "web_search_cli"/, JSON.stringify(bad));
+});
+
+test('config: web_search_fallback and duckduckgo_url defaults and validation', () => {
+  assert.equal(DEFAULTS.web_search_fallback, 'duckduckgo');
+  assert.equal(DEFAULTS.duckduckgo_url, 'https://html.duckduckgo.com/html/');
+  const load = (o: Record<string, unknown>) => loadConfig(file(JSON.stringify(o)));
+  assert.equal(load({ web_search_fallback: '' }).web_search_fallback, '');
+  assert.equal(load({ web_search_fallback: 'duckduckgo' }).web_search_fallback, 'duckduckgo');
+  for (const bad of ['google', 'DuckDuckGo', ' ', 0, null])
+    assert.throws(() => load({ web_search_fallback: bad }), /invalid value for "web_search_fallback"/, String(bad));
+  assert.equal(load({ duckduckgo_url: 'http://127.0.0.1:9/html/' }).duckduckgo_url, 'http://127.0.0.1:9/html/');
+  for (const bad of ['http://html.duckduckgo.com/html/', 'https://u:p@html.duckduckgo.com/html/', 'https://html.duckduckgo.com/html/?q=x', 'https://html.duckduckgo.com/html/#x', ''])
+    assert.throws(() => load({ duckduckgo_url: bad }), /invalid value for "duckduckgo_url"/, bad);
 });

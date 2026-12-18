@@ -5,14 +5,18 @@ import { anthropic } from './anthropic.ts';
 import { openai } from './openai.ts';
 import { isApprovalMode, REASONING_EFFORTS } from './config.ts';
 import { CHAT_COMMANDS, handleChatCommand } from './chat-commands.ts';
+import { loadSavedPlan, runAutopilot, type SavedPlan } from './autopilot.ts';
 import type { EventType } from './db.ts';
 import { reviewApproval, runTurn, sessionCommand, type RunOpts } from './loop.ts';
 import { sessionMetrics } from './metrics.ts';
-import { bodyRows, chatRows, composer, floatingBox, frame, MIN_COLS, MIN_ROWS, THEMES, WIDE_COLS, type Theme, type Line, type View } from './screen.ts';
-import { APPROVAL_OPTIONS, METRIC_LABELS, MODES, T, choicePrompt, questionLines, type Mode } from './text.ts';
-import { approvalKey, approvalLabel, needsStorageConfirmation, type Approval, type AskUser } from './tools.ts';
+import { bodyRows, chatRows, composer, floatingRows, frame, MIN_COLS, MIN_ROWS, THEMES, WIDE_COLS, type Theme, type Line, type View } from './screen.ts';
+import { APPROVAL_OPTIONS, METRIC_LABELS, MODES, PERSONAS, T, choicePrompt, questionLines, visible, type Mode } from './text.ts';
+import { RESEARCH_ALWAYS_ASK, approvalKey, approvalLabel, executable, needsStorageConfirmation, runProcess, type Approval, type AskUser } from './tools.ts';
 import type { Attachment, ContextUsage, ModelInfo } from './types.ts';
 import { attachmentCommand, attachmentLabel } from './attachments.ts';
+import { resolveKey } from './secrets.ts';
+import { searchTargets } from './web-search.ts';
+import { endpointIdentity, userModelSettings, type Binding, type ModelSettings } from './model-settings.ts';
 
 export type TermIn = {
   setRawMode(raw: boolean): unknown; setEncoding(enc: 'utf8'): unknown; resume(): unknown; pause(): unknown;
@@ -22,12 +26,44 @@ export type TermOut = {
   columns: number; rows: number; write(s: string): unknown;
   on(event: 'resize', f: () => void): unknown; off(event: 'resize', f: () => void): unknown;
 };
-export type TuiOpts = Omit<RunOpts, 'approve' | 'signal' | 'onDelta' | 'onEvent' | 'onContextUsage'>;
+export type TuiOpts = Omit<RunOpts, 'approve' | 'signal' | 'onDelta' | 'onEvent' | 'onContextUsage'> & { modelSettings?: ModelSettings };
 
 const ACTIVITY_KEYS = ['turns', 'steps', 'tool_calls', 'tool_errors', 'approvals_denied'];
 const TOKEN_KEYS = ['prompt_tokens', 'completion_tokens', 'usage_missing'];
 const COMMANDS = CHAT_COMMANDS.map((c) => c.name);
 const commandLabel = (cmd: string) => cmd === '/model' ? 'Choose model' : CHAT_COMMANDS.find((c) => c.name === cmd)?.summary ?? '';
+const GIT_REFRESH_MS = 5_000;
+const GIT_DIFF = ['--numstat', '-z', '--no-relative', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all'];
+const gitOid = (text?: string) => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(text ?? '') ? text : undefined;
+function gitTotals(stats: string) {
+  let added = 0, deleted = 0;
+  for (const entry of stats.split('\0')) {
+    const m = /^(\d+)\t(\d+)\t/.exec(entry); // Binary files print -\t-.
+    if (m) { added += Number(m[1]); deleted += Number(m[2]); }
+  }
+  return { added, deleted };
+}
+/**
+ * Sidebar rows for one body: the existing sections on top, the PLAN block on the last rows.
+ * When space runs short the PLAN block keeps its header and one task and replaces the lowest
+ * existing rows; long task lists show a window holding the active task.
+ */
+export function planSidebar(side: Line[], plan: Line[], rows: number): Line[] {
+  if (rows <= 0) return [];
+  const blank: Line = { text: '', tone: 'plain' };
+  if (!plan.length) return [...side, ...Array<Line>(rows).fill(blank)].slice(0, rows);
+  const [header, ...tasks] = plan;
+  const planRows = Math.min(rows, plan.length, Math.max(Math.min(2, plan.length), rows - side.length - 1));
+  const shown = planRows - 1;
+  let anchor = tasks.findIndex((t) => /^\[[>!]\]/.test(t.text)); // started, not done
+  if (anchor < 0) anchor = tasks.findIndex((t) => t.text.startsWith('[ ]'));
+  if (anchor < 0) anchor = tasks.length - 1;
+  const start = Math.max(0, Math.min(anchor, tasks.length - shown));
+  const block = [header, ...tasks.slice(start, start + shown)];
+  const kept = side.slice(0, Math.max(0, rows - planRows - 1));
+  return [...kept, ...Array<Line>(rows - kept.length - block.length).fill(blank), ...block];
+}
+
 const FRAME_MS = 16; // at most ~60 redraws a second while a reply streams (Part79)
 const short = (s: string) => { const v = s.replace(/\s+/g, ' '); return v.length > 100 ? v.slice(0, 100) + '…' : v; };
 const ARROWS: Record<string, number> = { '\x1b[A': -1, '\x1bOA': -1, '\x1b[B': 1, '\x1bOB': 1 };
@@ -39,7 +75,7 @@ const SCROLL: Record<string, (page: number) => number> = {
 const ESCAPE = /^\x1b(?:\[[0-?]*[ -/]*[@-~]|O.)?/; // one CSI or SS3 sequence, or a lone ESC
 const ENHANCED_KEYS: Record<string, string> = {
   '\x1b[27u': '\x1b', '\x1b[13u': '\r', '\x1b[57414u': '\r',
-  '\x1b[99;5u': '\x03', '\x1b[100;5u': '\x04', '\x1b[121;5u': '\x19',
+  '\x1b[112;5u': '\x10', '\x1b[99;5u': '\x03', '\x1b[100;5u': '\x04', '\x1b[121;5u': '\x19',
   '\x1b[109;5u': '\x1d', '\x1b[93;5u': '\x1d', '\x1b[27;5;109~': '\x1d', // Ctrl+M (enhanced) or Ctrl+] (legacy)
   '\x1b[103;5u': '\x07', '\x1b[13;5u': '\x07', '\x1b[57414;5u': '\x07', '\x1b[27;5;13~': '\x07',
   '\n': '\x07', // Legacy Ctrl+Enter (including Windows Terminal) sends LF; Enter sends CR.
@@ -52,7 +88,7 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   const prompts: string[] = [];
   type Queued = { prompt: string; attachment?: Attachment; mode: Mode };
   let mode = o.mode ?? 'Build';
-  let turnMode: Mode | undefined;
+  let turnMode: Mode | 'Autopilot' | undefined;
   const queues = new Map<string, Queued[]>();
   let queue: Queued[] = [];
   let attached: Attachment | undefined;
@@ -81,14 +117,20 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   const matchingCommands = () => COMMANDS.filter((cmd) => cmd.startsWith(text.toLowerCase()));
   let config = o.config;
   let contextUsage: ContextUsage | undefined;
+  let gitLines: Line[] = [];
+  // PLAN.json as last read (or the running Autopilot snapshot) plus the newest run of those exact bytes.
+  let planView: { saved: SavedPlan; progress?: ReturnType<typeof o.store.planProgress> } | undefined;
+  let planReading = false, planAgain = false;
   // ponytail: cache for this TUI run; add explicit refresh if live catalog changes matter.
   const initial = o.provider;
+  // Resolved on the provider's first request; a key store failure becomes one chat warning.
+  const lazyKey = (name: string, fallback: string) => () => name ? resolveKey(name, { fallback, cwd: o.cwd, warn: (text) => say({ text, tone: 'error' }) }) : Promise.resolve(fallback);
   const localConfig = { ...config, api: 'lmstudio', provider_name: config.lm_studio_provider_name.trim() || 'LM Studio', model: config.lm_studio_model, base_url: config.lm_studio_base_url };
-  const choices = config.providers ? [{ provider: initial, config }, ...Object.entries(config.providers).filter(([id]) => id !== config.default_provider).map(([id, profile]) => {
+  const choices = config.providers ? [{ id: config.default_provider ?? 'default', provider: initial, config }, ...Object.entries(config.providers).filter(([id]) => id !== config.default_provider).map(([id, profile]) => {
     const next = { ...config, ...profile, default_provider: id };
-    const provider = new HttpProvider(profile.api === 'anthropic' ? anthropic : openai, next, process.env[profile.api_key_env] || (id === 'lmstudio' ? 'lm-studio' : ''));
-    return { provider, config: next };
-  })] : [{ provider: initial, config }, { provider: new HttpProvider(openai, localConfig, process.env.LM_STUDIO_API_KEY || 'lm-studio'), config: localConfig }];
+    const provider = new HttpProvider(profile.api === 'anthropic' ? anthropic : openai, next, lazyKey(profile.api_key_env, id === 'lmstudio' ? 'lm-studio' : ''));
+    return { id, provider, config: next };
+  })] : [{ id: 'default', provider: initial, config }, { id: 'lmstudio', provider: new HttpProvider(openai, localConfig, lazyKey('LM_STUDIO_API_KEY', 'lm-studio')), config: localConfig }];
   let active = 0, selected = 0;
   let modelCatalog: ModelInfo[] | undefined;
   let catalogRequest: Promise<ModelInfo[]> | undefined;
@@ -97,7 +139,28 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   const themes = Object.keys(THEMES) as Theme[];
   const savedTheme = o.store.theme();
   let theme: Theme = themes.find((name) => name === savedTheme) ?? 'Classic';
-  let picker: { index: number; themes?: boolean; providers?: boolean; models?: ModelInfo[]; modelIndex?: number; error?: string } | undefined;
+  // Restore the last confirmed provider/model/effort. Local data only: the saved context limits stand in for a catalog lookup.
+  const settings = o.modelSettings ?? userModelSettings(o.cwd);
+  const bindingOf = (c: typeof choices[number]): Binding => ({ provider: c.id, api: c.config.api, endpoint: endpointIdentity(c.config.base_url) });
+  const savedChoice = settings.load(choices.map(bindingOf));
+  let restored = false; // set only after selectModel succeeds; gates startup discovery
+  if (savedChoice) {
+    const i = choices.findIndex((c) => c.id === savedChoice.provider);
+    try {
+      if (i < 0) throw new Error('unknown provider');
+      choices[i].provider.selectModel!(savedChoice.model, savedChoice.effort);
+      active = selected = i;
+      o.provider = choices[i].provider;
+      config = { ...choices[i].config, approval: config.approval, model: savedChoice.model.id, reasoning_effort: savedChoice.effort };
+      restored = true;
+    } catch { /* missing profile or unusable model: keep configured defaults */ }
+  }
+  const savedPersona = o.store.persona();
+  let persona = PERSONAS.find((name) => name === savedPersona) ?? PERSONAS[0];
+  let picker: { index: number; themes?: boolean; providers?: boolean; models?: ModelInfo[]; modelIndex?: number; error?: string; start?: number } | undefined;
+  // Overlay-only redraw: valid while the base frame is unchanged (baseDirty false) and the picker geometry matches.
+  let baseDirty = true;
+  let overlay: { key: string; rows: string[] } | undefined;
   let controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let top: number | undefined; // first chat row shown while scrolled up; undefined follows the newest output
@@ -119,10 +182,41 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   const side = (context: Line): Line[] => {
     const m = sessionMetrics(o.store, sessionId) as unknown as Record<string, number | null>;
     const metric = (k: string): Line => ({ text: `${k === 'steps' ? 'model requests' : METRIC_LABELS[k]}: ${m[k] ?? '—'}`, tone: k === 'tool_errors' && m[k] ? 'error' : 'plain' });
-    return [{ text: 'SESSION', tone: 'accent' }, { text: o.store.session(sessionId)?.name ?? sessionId, tone: 'plain' }, context,
+    return [{ text: 'SESSION', tone: 'accent' }, { text: o.store.session(sessionId)?.name ?? sessionId, tone: 'plain' }, ...gitLines, context,
       { text: T.approvalMode(config.approval), tone: 'plain' }, { text: '', tone: 'plain' },
       { text: 'ACTIVITY', tone: 'accent' }, ...ACTIVITY_KEYS.map(metric), { text: '', tone: 'plain' },
       { text: 'TOKENS', tone: 'accent' }, ...TOKEN_KEYS.map(metric)];
+  };
+  const planStatus = () => { if (planView) planView.progress = o.store.planProgress(o.cwd, planView.saved.sha256); };
+  const planLines = (): Line[] => {
+    if (!planView) return [];
+    const { saved: { plan }, progress: p } = planView;
+    const done = new Set(p?.done), started = new Set(p?.started);
+    // Done in a matching run or saved as done in PLAN.json. 'doing' in the file means an earlier run started it and never finished.
+    const isDone = (i: number) => done.has(i + 1) || plan.tasks[i].status === 'done';
+    const finished = plan.tasks.filter((_, i) => isDone(i)).length;
+    const outcome = p?.ended ? (p.reason === 'done' ? ' verified' : ' stopped') : '';
+    return [{ text: `PLAN ${finished}/${plan.tasks.length}${outcome}`, tone: 'accent' }, ...plan.tasks.map((task, i): Line => {
+      const n = i + 1;
+      // ponytail: a crash before the 'doing' write leaves no trace in PLAN.json, so a matching run's task keeps '[>]' until the plan runs again.
+      const [mark, tone]: [string, Line['tone']] = isDone(i) ? ['[x]', 'ok'] : started.has(n) ? (p?.ended ? ['[!]', 'error'] : ['[>]', 'accent'])
+        : task.status === 'doing' ? ['[!]', 'error'] : ['[ ]', 'dim'];
+      return { text: `${mark} ${n} ${task.goal}`, tone };
+    })];
+  };
+  // At most one read in flight; a request during a read runs once more afterwards. Failures hide the section.
+  const refreshPlan = () => {
+    // During a run the sidebar follows its snapshot and events; the file gains status writes that would hide the live run.
+    if (closed || (busy && turnMode === 'Autopilot')) return;
+    if (planReading) { planAgain = true; return; }
+    planReading = true;
+    loadSavedPlan(o.cwd, config, AbortSignal.timeout(10_000))
+      .then((saved) => { planView = { saved }; planStatus(); }, () => { planView = undefined; })
+      .finally(() => {
+        planReading = false;
+        draw();
+        if (planAgain) { planAgain = false; refreshPlan(); }
+      });
   };
   const pickerRows = (rows: number): string[] => {
     if (!picker) return [];
@@ -136,7 +230,11 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     if (picker.providers) return ['Providers | Enter select | Esc cancel', ...choices.map((c, i) => (index === i ? '> ' : '  ') + (c.config.provider_name.trim() || c.provider.api))];
     if (!models) return [T.modelLoading, 'Esc cancel'];
     const count = Math.min(7, rows - 6, models.length);
-    const start = Math.max(0, Math.min(index - Math.floor(count / 2), models.length - count));
+    // The window stays put until the selection crosses an edge; centered only when first shown.
+    let start = picker.start ?? index - Math.floor(count / 2);
+    if (index < start) start = index;
+    else if (index >= start + count) start = index - count + 1;
+    start = picker.start = Math.max(0, Math.min(start, models.length - count));
     return [T.modelTitle, ...models.slice(start, start + count).map((m, i) =>
       `${start + i === index ? '>' : ' '} ${m.id === choices[selected].provider.model ? '*' : ' '} ${m.context || m.input ? ' ' : '?'} ${m.id}`),
       picker.error ?? T.modelPosition(index + 1, models.length)];
@@ -152,6 +250,18 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   const paint = () => {
     timer = undefined;
     const { columns: cols, rows } = output;
+    const modelList = !!picker?.models && picker.modelIndex === undefined && !picker.themes && !picker.providers && cols >= MIN_COLS && rows >= MIN_ROWS;
+    if (modelList && !baseDirty && overlay) {
+      const next = floatingRows(pickerRows(rows), cols, rows, theme);
+      const key = `${cols}x${rows}:${next.length}:${picker!.models!.length}`;
+      if (key === overlay.key) {
+        const changed = next.filter((row, i) => row !== overlay!.rows[i]);
+        overlay.rows = next;
+        if (changed.length) output.write('\x1b[?2026h' + changed.join('') + '\x1b[?2026l');
+        return;
+      }
+    }
+    baseDirty = false;
     if (top !== undefined && top >= lastTop()) top = undefined; // a resize can make the whole chat fit
     const below = top === undefined ? 0 : chatRows(chat, cols) - top - bodyRows(cols, rows);
     const context = contextLine();
@@ -160,8 +270,8 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     const divider = cols < WIDE_COLS ? ' · ' : '  ·  ';
     const head = [provider, o.provider.model, `Effort: ${effort}`, ...(busy && step ? [T.tuiStep(step, config.max_steps)] : []), o.cwd].join(divider);
     const view: View = { head,
-      side: side(context), summary: `${context.text}  ·  ${config.approval}`, chat, top,
-      hint: T.tuiMode(turnMode ?? mode) + (pending ? pending.approval ? APPROVAL_OPTIONS[1] : '' : (attached ? attachmentLabel(attached) + ' | ' : '') + (queue.length ? T.tuiQueued(queue.length, !busy) : '') + (below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint)),
+      side: cols >= WIDE_COLS && planView ? planSidebar(side(context), planLines(), bodyRows(cols, rows)) : side(context), summary: `${context.text}  ·  ${config.approval}`, chat, top,
+      hint: T.tuiPersona(persona) + T.tuiMode(turnMode ?? mode) + (pending ? pending.approval ? APPROVAL_OPTIONS[1] : '' : (attached ? attachmentLabel(attached) + ' | ' : '') + (queue.length ? T.tuiQueued(queue.length, !busy) : '') + (below > 0 ? T.tuiScrolled(below) : busy ? T.tuiBusyHint : T.tuiHint)),
       status: pending?.approval ? APPROVAL_OPTIONS[0] : contextUsage?.compaction === 'running' ? T.contextCompacting
         : contextUsage?.compaction === 'failed' ? T.contextCompactionFailed
         : contextUsage?.compaction === 'trimmed' ? T.contextTrimmed : busy ? T.tuiBusy : undefined,
@@ -170,15 +280,69 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     const palette = picker?.themes ? themes[picker.index] : theme;
     const lines = frame(view, cols, rows, palette);
     const box = picker ? pickerRows(rows) : commandsOpen() ? commandRows(rows) : undefined;
+    const boxRows = box ? floatingRows(box, cols, rows, palette) : [];
+    overlay = modelList ? { key: `${cols}x${rows}:${boxRows.length}:${picker!.models!.length}`, rows: boxRows } : undefined;
     // Synchronized output (DEC 2026): terminals that know it show the frame at once; the rest ignore the mode.
     const cursor = picker || cols < MIN_COLS || rows < MIN_ROWS ? '\x1b[?25l' :
       `\x1b[${rows - 1};${composer(view.input, cols, view.inputCursor).column}H\x1b[?25h`;
     output.write('\x1b[?2026h' + lines.map((l, i) => `\x1b[${i + 1};1H${l}`).join('') +
-      (box ? floatingBox(box, cols, rows, palette) : '') + cursor + '\x1b[?2026l');
+      boxRows.join('') + cursor + '\x1b[?2026l');
     choiceVisible = !!pending && cols >= MIN_COLS && rows >= MIN_ROWS;
   };
-  const draw = () => { if (!closed) timer ??= setTimeout(paint, FRAME_MS); };
+  const draw = () => { baseDirty = true; if (!closed) timer ??= setTimeout(paint, FRAME_MS); };
+  const drawOverlay = () => { if (!closed) timer ??= setTimeout(paint, FRAME_MS); };
   const say = (line: Line) => { current = null; chat.push(line); draw(); };
+
+  const gitRunner = (signal?: AbortSignal) => {
+    let git: string;
+    try { git = executable('git'); } catch { return; }
+    return async (args: string[], input?: string) => {
+      if (closed || signal?.aborted) return;
+      let stdout = '';
+      // Fail closed on older Git without --no-lazy-fetch; never fall back to a fetch-capable invocation.
+      const result = await runProcess(git, ['--no-pager', '--no-optional-locks', '--no-lazy-fetch', '--no-replace-objects', '-c', 'core.fsmonitor=false', ...args], false,
+        { cwd: o.cwd, config: { ...config, shell_timeout_ms: Math.min(config.shell_timeout_ms, GIT_REFRESH_MS) }, signal }, input, (text) => { stdout = text; }, true);
+      if (!result.is_error) return stdout;
+    };
+  };
+  let gitPending: Promise<void> | undefined;
+  let worktreePending: Promise<void> | undefined;
+  const refreshGit = () => {
+    if (closed || gitPending || worktreePending || output.columns < WIDE_COLS || output.rows < MIN_ROWS) return;
+    const run = gitRunner();
+    if (!run) return;
+    // ponytail: poll only on wide terminals; use filesystem notifications if polling cost matters.
+    gitPending = (async () => {
+      const [ref, head] = await Promise.all([
+        run(['symbolic-ref', '--quiet', 'HEAD']),
+        run(['rev-parse', '--verify', '--quiet', 'HEAD']).then((s) => gitOid(s?.trim())),
+      ]);
+      const branch = ref?.trim().replace(/^refs\/heads\//, '') || head?.slice(0, 12);
+      const next: Line[] = [];
+      if (branch) {
+        // Read attributes from a tree, not the worktree (even --cached reads worktree attributes by default).
+        const attrs = head ?? gitOid((await run(['hash-object', '-t', 'tree', '--stdin'], ''))?.trim());
+        const [stats, counts] = await Promise.all([
+          attrs ? run([`--attr-source=${attrs}`, 'diff', '--cached', ...GIT_DIFF, attrs, '--']) : undefined,
+          ref && head ? run(['rev-list', '--left-right', '--count', `${head}...@{upstream}`, '--']) : undefined,
+        ]);
+        // A commit can update the index between queries. Discard samples taken across a HEAD change.
+        const currentHead = gitOid((await run(['rev-parse', '--verify', '--quiet', 'HEAD']))?.trim());
+        if (head !== currentHead) return;
+        next.push({ text: T.tuiGitBranch(branch), tone: 'accent' });
+        if (stats !== undefined) {
+          const { added, deleted } = gitTotals(stats);
+          if (added || deleted) next.push({ text: T.tuiGitLines('Staged', added, deleted), tone: 'plain' });
+        }
+        const tracking = /^(\d+)\t(\d+)$/.exec(counts?.trim() ?? '');
+        if (tracking) next.push({ text: T.tuiGitSync(tracking[1], tracking[2]), tone: 'plain' });
+      }
+      if (closed || next.map(line => line.text).join('\n') === gitLines.map(line => line.text).join('\n')) return;
+      gitLines = next;
+      draw();
+    })().catch(() => { gitLines = []; draw(); }).finally(() => { gitPending = undefined; });
+  };
+  const resize = () => { draw(); refreshGit(); refreshPlan(); };
 
   const choose = (count: number, approval = false) => new Promise<number | undefined>((resolve) => {
     choiceVisible = false;
@@ -188,6 +352,40 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       resolve(choice);
     } };
   });
+  const snapshotWorktree = async () => {
+    top = undefined;
+    if (mode !== 'Build' || config.approval === 'disable') return say({ text: T.tuiGitUnavailable, tone: 'error' });
+    const run = gitRunner((controller = new AbortController()).signal);
+    if (!run) return say({ text: T.tuiGitFailed, tone: 'error' });
+    busy = true;
+    step = 0;
+    try {
+      say({ text: T.tuiGitConfirm, tone: 'ask' });
+      if (await choose(2) !== 1 || closed || controller.signal.aborted) return;
+      worktreePending = (async () => {
+        const status = await run(['status', '--porcelain=v2', '-z', '--no-renames', '--ignore-submodules=all', '--untracked-files=normal']);
+        if (closed || controller.signal.aborted) return;
+        if (status === undefined) return say({ text: T.tuiGitFailed, tone: 'error' });
+        const head = gitOid((await run(['rev-parse', '--verify', '--quiet', 'HEAD']))?.trim());
+        const base = head ?? gitOid((await run(['hash-object', '-t', 'tree', '--stdin'], ''))?.trim());
+        const stats = base ? await run(['diff', ...GIT_DIFF, base, '--']) : undefined;
+        if (closed || controller.signal.aborted) return;
+        const dirty = status.split('\0').some(entry => /^[1u?] /.test(entry));
+        const totals = stats === undefined ? undefined : gitTotals(stats);
+        const label = totals ? `; ${T.tuiGitLines('Tracked', totals.added, totals.deleted)}` : '';
+        say({ text: T.tuiGitSnapshot(dirty, label), tone: 'ok' });
+      })();
+      await worktreePending;
+    } catch {
+      say({ text: T.tuiGitFailed, tone: 'error' });
+    } finally {
+      worktreePending = undefined;
+      busy = false;
+      applyStartupModel();
+      draw();
+      if (!controller.signal.aborted) pickUpQueued();
+    }
+  };
   const askUser: AskUser = (question, options) => {
     if (closed || controller.signal.aborted) return Promise.resolve(undefined);
     top = undefined;
@@ -202,15 +400,16 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       return await choose(2) === 1 && !signal.aborted ? 'allowed' : 'rejected';
     }
     const key = approvalKey(tool, args);
-    if (grants.has(key)) return 'allowed';
+    const researchScript = mode === 'Research' && RESEARCH_ALWAYS_ASK.has(tool);
+    if (!researchScript && grants.has(key)) return 'allowed';
     const review = config.approval === 'smart' ? await reviewApproval(o.provider, prompt, tool, args, signal) : undefined;
     if (closed || signal.aborted) return 'rejected';
-    say({ text: T.tuiAsk(approvalLabel(config, tool)), tone: 'ask' });
+    say({ text: T.tuiAsk(tool === 'web_search' ? searchTargets(config) : approvalLabel(config, tool)), tone: 'ask' });
     say({ text: JSON.stringify(args, null, 2), tone: 'dim' });
     if (review) say({ text: review, tone: 'ask' });
     const choice = await choose(3, true);
     if (signal.aborted) return 'rejected';
-    if (choice === 2) grants.add(key);
+    if (choice === 2 && !researchScript) grants.add(key);
     return choice === 1 || choice === 2 ? 'allowed' : 'rejected';
   };
 
@@ -291,6 +490,8 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       }
       picker = undefined;
       startupModel = undefined;
+      try { settings.save({ binding: bindingOf(choices[selected]), model, effort: reasoning_effort }); }
+      catch { modelNotice(T.modelSaveFailed, 'error'); }
       active = selected;
       o.provider = choices[active].provider;
       config = { ...choices[active].config, approval: config.approval, model: model.id, reasoning_effort };
@@ -312,8 +513,17 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     }
     if (type === 'tool/call') say({ text: T.toolCall(p.name, short(p.arguments)).trimStart(), tone: 'tool' });
     if (type === 'tool/result') say({ text: T.tuiToolResult(p.name, !p.is_error, p.content.length) + (p.is_error ? ': ' + short(p.content) : ''), tone: p.is_error ? 'error' : 'ok' });
-    if (type === 'turn/end') say({ text: T.turnEnd(p.reason, p.detail, p.steps), tone: p.reason === 'done' ? 'ok' : 'error' });
+    if (type === 'autopilot/start') inAutopilot = true;
+    if (type === 'turn/end') say(inAutopilot
+      ? { text: `Builder turn ${T.turnEnd(p.reason, p.detail, p.steps)} (not yet verified)`, tone: p.reason === 'done' ? 'tool' : 'error' }
+      : { text: T.turnEnd(p.reason, p.detail, p.steps), tone: p.reason === 'done' ? 'ok' : 'error' });
+    if (type === 'autopilot/end') { // authoritative outcome, same formatter live and on replay
+      inAutopilot = false;
+      const ok = p.reason === 'done';
+      say({ text: `Autopilot ${ok ? 'verified' : 'NOT verified'}: ${T.autopilotProgress(p.completed_tasks, p.total_tasks)} ${T.turnEnd(p.reason, p.detail, p.steps)}`, tone: ok ? 'ok' : 'error' });
+    }
   };
+  let inAutopilot = false;
   const loadChat = () => {
     chat.length = 0;
     prompts.length = 0;
@@ -323,24 +533,61 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     top = undefined;
     current = null;
     contextUsage = undefined;
-    for (const { type, payload } of o.store.conversation(sessionId)) entry(type, payload);
+    inAutopilot = false;
+    // Audit events are merged by seq for display only; provider context still reads conversation().
+    const audit = o.store.events(sessionId).filter((e) => e.type === 'autopilot/start' || e.type === 'autopilot/end');
+    const rows = [...o.store.conversation(sessionId), ...audit].sort((a, b) => a.seq - b.seq);
+    for (const { type, payload } of rows) entry(type, payload);
+    if (inAutopilot) { // a start with no end: never shown as verified
+      inAutopilot = false;
+      say({ text: 'Autopilot NOT verified: no end event recorded (interrupted).', tone: 'error' });
+    }
   };
 
-  const turn = async ({ prompt, attachment, mode }: Queued) => {
+  const turn = async ({ prompt, attachment, mode }: Queued, autopilot = false) => {
     busy = true;
-    turnMode = mode;
+    turnMode = autopilot ? 'Autopilot' : mode;
     step = 0;
     controller = new AbortController();
     try {
-      await runTurn({
+      const opts: RunOpts = {
         ...o, sessionId, config, mode, askUser, approve: (tool, args) => approve(tool, args, prompt), signal: controller.signal,
         onContextUsage: (usage) => { contextUsage = usage; draw(); },
         onDelta: (t) => { if (!current) chat.push((current = { text: T.assistantEntry, tone: 'plain' })); current.text += t; draw(); },
         onEvent: (type, payload) => {
           if (type === 'request/header') { step = payload.step; draw(); }
+          if (type === 'autopilot/check') say({ text: `${payload.status}: ${payload.command}`, tone: payload.status === 'failed' ? 'error' : 'tool' });
           entry(type, payload);
+          if (type === 'autopilot/plan' && typeof payload.sha256 === 'string') { // show the snapshot this run uses
+            const { brief, tasks, final_check } = payload;
+            planView = { saved: { plan: { brief, tasks, final_check }, sha256: payload.sha256 } };
+          }
+          if (type === 'autopilot/plan' || type === 'autopilot/task' || type === 'autopilot/end') {
+            planStatus();
+            draw();
+            // Paint the outcome now: the reload after the run may find different PLAN.json bytes.
+            if (type === 'autopilot/end' && !closed) { clearTimeout(timer); paint(); }
+          }
         },
-      }, prompt, attachment);
+      };
+      if (autopilot) {
+        top = undefined;
+        if (config.approval === 'disable') say({ text: 'Autopilot is unavailable while approvals are disabled.', tone: 'error' });
+        else {
+          // Read and validate once; the confirmed run executes this exact snapshot, never a reread.
+          let snapshot: SavedPlan | undefined;
+          try { snapshot = await loadSavedPlan(o.cwd, config, controller.signal); }
+          catch (e) { say({ text: `${T.autopilotSavedPlan} ${visible((e as Error).message)}`, tone: 'error' }); }
+          if (snapshot) {
+            say({ text: T.autopilotPreview(snapshot.sha256, snapshot.plan), tone: 'plain' });
+            say({ text: `${T.autopilotWarning}\n${T.autopilotConfirm}`, tone: 'ask' });
+          }
+          if (snapshot && await choose(2) === 1 && !controller.signal.aborted) {
+            const result = await runAutopilot({ ...opts, config: { ...config, approval: 'allow' } }, undefined, { snapshot });
+            void result; // the autopilot/end event already rendered the summary
+          }
+        }
+      } else await runTurn(opts, prompt, attachment);
     } catch (e) {
       say({ text: 'error: ' + (e instanceof Error ? e.message : String(e)), tone: 'error' });
     }
@@ -348,6 +595,8 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     turnMode = undefined;
     applyStartupModel();
     draw();
+    refreshGit();
+    refreshPlan();
     if (!controller.signal.aborted) pickUpQueued();
   };
 
@@ -356,14 +605,16 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
   };
 
   return new Promise<void>((resolve) => {
+    const gitTimer = setInterval(refreshGit, GIT_REFRESH_MS).unref();
     const restore = () => {
       if (closed) return;
       closed = true;
       picker = undefined;
       catalogAbort.abort();
+      clearInterval(gitTimer);
       clearTimeout(timer);
       input.off('data', onKey);
-      output.off('resize', draw);
+      output.off('resize', resize);
       process.off('exit', restore);
       process.off('SIGTERM', terminate);
       process.off('SIGHUP', hangup);
@@ -372,14 +623,26 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
       finally {
         input.setRawMode(false);
         input.pause();
-        resolve();
+        if (worktreePending) controller.abort();
+        if (gitPending || worktreePending) void Promise.allSettled([gitPending, worktreePending]).then(() => resolve());
+        else resolve();
       }
     };
-    const terminate = () => { try { restore(); } finally { process.exit(143); } };
-    const hangup = () => { try { restore(); } finally { process.exit(129); } };
+    const stop = (code: number) => {
+      const subprocesses = [gitPending, worktreePending];
+      try { restore(); } finally {
+        if (subprocesses.some(Boolean)) void Promise.allSettled(subprocesses).then(() => process.exit(code));
+        else process.exit(code);
+      }
+    };
+    const terminate = () => stop(143);
+    const hangup = () => stop(129);
     const left = () => caret - (caret > 1 && text.charCodeAt(caret - 1) >= 0xdc00 && text.charCodeAt(caret - 1) <= 0xdfff ? 2 : caret ? 1 : 0);
     const right = () => caret + (text.codePointAt(caret)! > 0xffff ? 2 : caret < text.length ? 1 : 0);
     const onKey = (chunk: string) => {
+      const navigating = (p: typeof picker) => !!p?.models && p.modelIndex === undefined && !p.themes && !p.providers;
+      const before = picker;
+      const wasNav = navigating(before);
       for (let i = 0; i < chunk.length;) {
         const key = chunk[i] === '\x1b' ? ESCAPE.exec(chunk.slice(i))![0] : String.fromCodePoint(chunk.codePointAt(i)!);
         i += key.length;
@@ -403,6 +666,14 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           continue;
         }
         if (picker) { pickerKey(c); continue; }
+        if (c === '\x10') { // Ctrl+P: next persona; ignored during a choice prompt
+          if (!pending) {
+            const next = PERSONAS[(PERSONAS.indexOf(persona) + 1) % PERSONAS.length];
+            try { o.store.setPersona(next); persona = next; }
+            catch { say({ text: T.personaSaveFailed, tone: 'error' }); }
+          }
+          continue;
+        }
         if (c === '\x1d') {
           if (!busy) mode = MODES[(MODES.indexOf(mode) + 1) % MODES.length];
           continue;
@@ -464,6 +735,8 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
           historyIndex = undefined;
           if (line === '/commands') { text = '/'; caret = 1; commandIndex = 0; continue; }
           if (line === '/exit') return restore();
+          if (line === '/autopilot') { void turn({ prompt: line, mode }, true); continue; }
+          if (line === '/git') { void snapshotWorktree(); continue; }
           if (line === '/themes') { picker = { themes: true, index: themes.indexOf(theme) }; continue; }
           if (line === '/model') { picker = { providers: true, index: active }; continue; }
           const fileCommand = attachmentCommand(line, o.cwd, attached);
@@ -506,7 +779,9 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
         }
         if (commandsOpen()) commandIndex = 0;
       }
-      draw();
+      // Keys inside an open model list only move the overlay; the base frame is untouched.
+      if (wasNav && picker === before && navigating(picker) && !picker!.error) drawOverlay();
+      else draw();
     };
     process.once('SIGTERM', terminate);
     process.once('SIGHUP', hangup);
@@ -518,10 +793,10 @@ export function runTui(input: TermIn, output: TermOut, o: TuiOpts): Promise<void
     input.setEncoding('utf8');
     input.on('data', onKey);
     input.resume();
-    output.on('resize', draw);
+    output.on('resize', resize);
     loadChat();
-    draw();
-    if (o.provider.listModels && o.provider.selectModel) {
+    resize();
+    if (!restored && o.provider === initial && o.provider.listModels && o.provider.selectModel) { // a restored profile needs no lookup
       void loadCatalog().then((models) => {
         if (o.provider !== initial) return;
         startupModel = models.find((model) => model.id === o.provider.model);

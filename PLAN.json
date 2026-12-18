@@ -1,0 +1,36 @@
+{
+  "brief": "Separate UI from logic. Today the core (loop.ts, tools.ts, autopilot.ts, provider wires, db.ts, config.ts) never imports a UI module, but src/tui.ts (and partly src/cli.ts) still hold non-UI logic: provider construction and key resolution (tui.ts choices/lazyKey, cli.ts WIRES/makeProvider), the approval policy duplicated in both front ends (storage confirmation, Research always-ask, session grants, smart review), Git status via runProcess/executable (gitRunner, gitTotals, GIT_DIFF), and PLAN task-state derivation (planLines). Goal: one new UI-free module, src/session.ts, holds this logic and returns plain data; tui.ts and cli.ts only collect input, call it, and render. Layout helpers (planSidebar) move to src/screen.ts. Rules: pure refactor, no user-visible behavior change in TUI or line mode; no new dependencies; src/session.ts imports no UI module (tui.ts, screen.ts) and never writes to stdout/stderr; screen.ts keeps importing only text.ts. Assumptions: one new file is enough (no per-concern modules, no interfaces with one implementation); existing tests in tests/tui.test.ts and tests/cli.test.ts are the behavior safety net and must pass unchanged except for import paths; new unit tests go in one file, tests/session.test.ts. Replaces the previous PLAN.json (key store, Research tools, plan sidebar), which is already implemented.",
+  "tasks": [
+    {
+      "goal": "Move provider construction and key resolution into src/session.ts.",
+      "acceptance": "Create src/session.ts exporting WIRES and providerChoices(config, initial, { cwd, warn }) that returns the same [{ id, provider, config }] list tui.ts builds today (configured profiles, or default plus LM Studio), with lazy key resolution via resolveKey and the same fallbacks ('lm-studio' for lmstudio). Also export makeProvider(config, { key, keyEnv, script?, allowUnavailable }) with the exact logic of cli.ts makeProvider, but throwing an Error instead of calling fail(); cli.ts catches and calls fail with the same message. tui.ts no longer imports provider.ts, anthropic.ts, openai.ts, or secrets.ts; cli.ts no longer defines WIRES or constructs HttpProvider. tests/session.test.ts covers: providerChoices with and without config.providers returns expected ids and configs; the key resolver is not called until the provider's first request; makeProvider throws T.noConfig / T.noKey(env) messages in the same cases as before and returns an unavailable stub when allowUnavailable.",
+      "check": "npm run typecheck && npm test -- tests/session.test.ts tests/tui.test.ts tests/cli.test.ts && node -e \"const s=require('fs').readFileSync('src/tui.ts','utf8');for(const m of ['./provider.ts','./anthropic.ts','./openai.ts','./secrets.ts'])if(s.includes(m)){console.error('tui.ts imports '+m);process.exit(1)}\"",
+      "status": "todo"
+    },
+    {
+      "goal": "Share one approval policy between the TUI and line mode.",
+      "acceptance": "Add createApprover to src/session.ts. Inputs: getters for config and mode, a provider getter for smart review, and a choose(message, count, signal, approval) callback supplied by the front end; it owns the grants Set and exposes approve(tool, args, prompt, signal) plus clearGrants(). Policy is exactly today's TUI policy: storage confirmation uses a 2-choice prompt; in Research, tools in RESEARCH_ALWAYS_ASK always prompt and are never granted; otherwise a granted key is allowed; 'smart' runs reviewApproval before prompting; choice 2 grants, 1 or 2 allow, anything else or an aborted signal rejects; no TTY/choose returns 'unavailable'. web_search uses searchTargets(config) as its label. tui.ts and cli.ts both use createApprover and delete their local approve and grants code; /approve and session switches call clearGrants(). Prompt text and choice handling are unchanged in both front ends. tests/session.test.ts covers: grant on choice 2 then auto-allow; Research run_shell prompts every time even after choice 2; storage confirmation path; aborted signal rejects; smart mode passes review text to choose; missing choose gives 'unavailable'.",
+      "check": "npm run typecheck && npm test -- tests/session.test.ts tests/tui.test.ts tests/cli.test.ts tests/loop.test.ts",
+      "status": "todo"
+    },
+    {
+      "goal": "Move Git status collection out of tui.ts.",
+      "acceptance": "Move GIT_DIFF, gitOid, gitTotals and the gitRunner process logic from tui.ts into src/session.ts as gitStatus(cwd, signal) returning plain data (for example { branch?, head?, added, deleted } or undefined when Git is missing or the call fails), with the same Git flags, bounded timeout, and awaited child close on teardown (keeps the Windows EPERM fix). tui.ts keeps only the refresh timer and formatting of that data into Line rows; it no longer imports runProcess or executable. tests/session.test.ts covers gitTotals parsing (including binary '-\\t-' entries) and gitStatus on a temp repo created with git init plus one modified file, skipped when git is not on PATH.",
+      "check": "npm run typecheck && npm test -- tests/session.test.ts tests/tui.test.ts && node -e \"const s=require('fs').readFileSync('src/tui.ts','utf8');for(const m of ['runProcess','executable(','GIT_DIFF'])if(s.includes(m)){console.error('tui.ts still has '+m);process.exit(1)}\"",
+      "status": "todo"
+    },
+    {
+      "goal": "Split PLAN task-state logic from sidebar layout.",
+      "acceptance": "Add planState(saved, progress) to src/session.ts returning { finished, total, outcome: 'verified'|'stopped'|undefined, tasks: [{ n, goal, state: 'done'|'running'|'failed'|'pending' }] } using exactly the rules in today's planLines (done in matching run or status 'done'; started and ended means failed; started otherwise running; file status 'doing' means failed; else pending). tui.ts planLines only maps states to the existing marks/tones ([x] ok, [>] accent, [!] error, [ ] dim). Move planSidebar (pure layout) from tui.ts to src/screen.ts and update its import in tests. tests/session.test.ts covers each state transition and the verified/stopped outcome; existing planSidebar tests still pass.",
+      "check": "npm run typecheck && npm test -- tests/session.test.ts tests/tui.test.ts",
+      "status": "todo"
+    },
+    {
+      "goal": "Lock the layering in place and document it.",
+      "acceptance": "Add one test in tests/session.test.ts that reads src/*.ts and fails if any module other than cli.ts imports tui.ts, if any module other than tui.ts imports screen.ts, if screen.ts imports anything besides text.ts, or if session.ts imports tui.ts/screen.ts or references process.stdout/process.stderr. Add a short 'Layers' paragraph to docs/reference.md (or README.md if no architecture section exists) naming core modules, src/session.ts, src/screen.ts, and the two front ends. Add a CHANGELOG.md entry noting an internal refactor with no behavior change.",
+      "check": "npm test -- tests/session.test.ts && node -e \"const f=require('fs');if(!f.readFileSync('CHANGELOG.md','utf8').includes('session.ts')){console.error('CHANGELOG missing');process.exit(1)}\"",
+      "status": "todo"
+    }
+  ],
+  "final_check": "npm run typecheck && npm test && npm run smoke"
+}

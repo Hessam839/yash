@@ -8,6 +8,7 @@
 yash                                   گفتگو در پوشهٔ جاری (= yash chat)
 yash "متن"                             یک کار (= yash run "متن")
 yash sessions | log [نشست] | metrics [نشست] | config
+yash keys set NAME | list | remove NAME
      [--session شناسه] [--json] [--yes] [--script فایل]
      [--config فایل] [--db مسیر] [--cwd پوشه] [--max-steps عدد] [--help]
 ```
@@ -22,10 +23,65 @@ yash sessions | log [نشست] | metrics [نشست] | config
 | `log <نشست>` | رویدادهای یک نشست |
 | `metrics <نشست>` | متریک‌های یک نشست |
 | `config` | کانفیگ مؤثر را چاپ می‌کند؛ دیتابیس نمی‌سازد |
+| `keys set NAME` | مقدار کلید را از ورودی پنهان ترمینال (بدون echo) یا stdin تا اولین newline می‌خواند و رمزشده ذخیره می‌کند. مقدار به‌صورت آرگومان رد می‌شود |
+| `keys list` | فقط نام کلیدهای ذخیره‌شده را چاپ می‌کند |
+| `keys remove NAME` | کلید را حذف می‌کند؛ نبودن کلید خطا با کد ۱ است |
+
+### Key store (`yash keys`)
+
+- `yash keys` keys are stored under their environment-variable names (`YASH_API_KEY`, each `api_key_env`, `LM_STUDIO_API_KEY`), so existing config keeps working.
+- Names match `^[A-Za-z_][A-Za-z0-9_]{0,63}# مرجع YASH
+
+این سند قرارداد بیرونی هارنس است: فرمان‌ها، کانفیگ، ابزارها، شمای لاگ و متریک‌ها.
+
+## خط فرمان
+
+```text
+yash                                   گفتگو در پوشهٔ جاری (= yash chat)
+yash "متن"                             یک کار (= yash run "متن")
+yash sessions | log [نشست] | metrics [نشست] | config
+yash keys set NAME | list | remove NAME
+     [--session شناسه] [--json] [--yes] [--script فایل]
+     [--config فایل] [--db مسیر] [--cwd پوشه] [--max-steps عدد] [--help]
+```
+
+`yash` از نصب‌کنندهٔ [Windows x64](https://github.com/Hessam839/yash/releases) یا با `npm link` از سورس در دسترس است. بدون نصب، `node src/cli.ts` همان فرمان است. اگر متن یک کار دقیقاً نام یک فرمان باشد (مثل `sessions`)، `yash run "sessions"` لازم است. `log` و `metrics` بدون شناسه آخرین نشست همین پوشه را نشان می‌دهند.
+
+| فرمان | کار |
+|---|---|
+| `run "متن"` | یک نوبت اجرا می‌کند و خارج می‌شود |
+| `chat` | گفتگوی تعاملی؛ خروج با `/exit`. در ترمینال واقعی تمام‌صفحه است: پنل راست متریک زنده، تأیید درون گفتگو، Ctrl+C لغو نوبت یا خروج در حالت بیکار، Ctrl+D خروج. اسکرول گفتگو: چرخ ماوس و فلش‌های بالا/پایین (۳ خط)، PgUp/PgDn (یک صفحه)، Home/End (اول و آخر). وقتی بالا رفته‌اید خروجی تازه نما را جابه‌جا نمی‌کند؛ End یا رسیدن به پایین دوباره دنبال خروجی می‌رود. با pipe، بدون TTY یا با `--json` خطی است |
+| `sessions` | فهرست نشست‌ها |
+| `log <نشست>` | رویدادهای یک نشست |
+| `metrics <نشست>` | متریک‌های یک نشست |
+. Values are 1–8192 bytes with no CR, LF, or NUL.
+- File: `<home>/.yash/secrets.json` (mode 0600, written atomically). It is never in the workspace and is not configurable. The location is rejected when `.yash` is a symlink, not a directory, or inside the workspace.
+- Format: `{"version":1,"backend":"dpapi"|"keychain"|"secret-service","master":<DPAPI blob or null>,"entries":{NAME:{"iv","tag","data"}}}`. Each entry is AES-256-GCM with a fresh 12-byte IV and the name as additional authenticated data, so edited or swapped entries fail authentication.
+- OS backends for the 32-byte master key: Windows DPAPI (CurrentUser, via `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`); macOS login Keychain (`/usr/bin/security`, service `yash`, account `master-key`); Linux Secret Service (`secret-tool`, same attributes). The key passes only on stdin/stdout, never argv or environment.
+- The file is bound to the current OS user and machine. Headless Linux without a Secret Service cannot use the store; environment variables still work.
+- Resolution: a non-empty environment variable wins, then the store, then the default (`lm-studio` for LM Studio, otherwise empty). The store is opened only when the variable is unset, and the OS tool runs only when a stored entry is actually read. If the store fails, the key counts as missing and one warning suggests `yash keys set NAME`.
+- Resolved keys are never assigned to `process.env`, so `run_shell`, `run_node`, and other child processes never see them. Stored values that were loaded are redacted to `[REDACTED]` in session events.
+- Exit codes: 0 on success, 1 on any error (usage, invalid name or value, missing entry, store failure).
 
 فرمان‌های محلی گفتگو (در حالت خطی و تمام‌صفحه): `/name <name>` نام نشست را تعیین یا عوض می‌کند؛ `/save` ذخیرهٔ خودکار در SQLite را تأیید می‌کند؛ `/sessions` نشست‌های همین پوشه را فهرست می‌کند؛ `/load <id-or-name>` نشست را با تاریخچه باز می‌کند؛ `/new` نشست تازه می‌سازد. این فرمان‌ها به مدل فرستاده نمی‌شوند.
 
+### اجرای خودکار از ایده تا پیاده‌سازی
+
+```bash
+yash run --autopilot --yes
+yash run --autopilot --yes "Build a local expense tracker" --max-steps 200
+```
+
+- در حالت `Plan`، عامل می‌تواند `PLAN.json` را در ریشهٔ پوشهٔ کاری بسازد، بخواند و با تأیید عادی ویرایش کند. فایل‌های دیگر فقط خواندنی‌اند. پس از بررسی طرح و فرمان‌های آزمون، در گفتگوی تمام‌صفحه `/autopilot` را وارد و تأیید کنید، یا فرمان اول بالا را اجرا کنید. اگر فایل وجود نداشته یا معتبر نباشد، اجرا متوقف می‌شود و طرح دیگری ساخته نمی‌شود.
+- اگر ایده را مستقیم به CLI بدهید، هارنس ابتدا یک طرح فقط‌خواندنی تولید می‌کند. در هر دو مسیر، طرح و فرمان‌های آزمون پیش از پیاده‌سازی در SQLite ثبت می‌شوند.
+- عامل کارها را در همان نشست، به‌ترتیب و بدون پرسش اجرا می‌کند. بعد از گزارش `STATUS: DONE`، خود هارنس فرمان آزمون را اجرا می‌کند. اگر آزمون شکست بخورد، عامل یک نوبت برای رفع مشکل دارد. فقط پس از موفقیت آزمون، کار `done` می‌شود. آزمون نهایی کل برنامه هم باید موفق شود. کیفیت آزمون به طرح و تست‌های تولیدشده بستگی دارد.
+- `--max-steps` سقف کل درخواست‌های مدل در این اجراست (جز خلاصه‌سازی و تلاش مجدد provider). `autopilot_timeout_ms` مهلت اجرای کامل است (پیش‌فرض یک ساعت). خطا، پایان بودجه، رد مجوز یا Ctrl+C اجرا را متوقف می‌کند.
+- برای CLI، `--yes` اجباری است؛ در گفتگوی تمام‌صفحه تأیید جداگانه لازم است. فرمان‌های ساخته‌شده توسط مدل با مجوزهای حساب کاربر اجرا می‌شوند؛ پوشهٔ کاری sandbox نیست. برای پروژهٔ نامطمئن از محیط ایزوله و پوشهٔ موقت استفاده کنید. مجوزهای نیازمند تأیید جداگانه خودکار داده نمی‌شوند.
+- برای بازبینی پیشرفت و خروجی آزمون‌ها از `yash log <session-id> --json` استفاده کنید. خروجی `--json` اجرا شمار `completed_tasks` و `total_tasks` را نیز دارد. اجرا در پیش‌زمینه است؛ پس از قطع فرایند به‌طور خودکار ادامه نمی‌یابد و `--session` با `--autopilot` پشتیبانی نمی‌شود.
+
 ### فرمان‌های گفتگوی تمام‌صفحه
+
+- در ترمینال‌های با پهنای ۸۰ ستون یا بیشتر، ستون راست نام شاخهٔ Git، وضعیت تغییرات و فاصله از شاخهٔ بالادست (در صورت وجود) را برای پوشهٔ کاری نشان می‌دهد. در حالت detached HEAD، شناسهٔ کوتاه commit نمایش داده می‌شود.
 
 - `/help` فهرست فرمان‌های چت و کاربردشان را نشان می‌دهد؛ `/help <command>` راهنمای یک فرمان (با یا بدون `/`) را می‌دهد. `/help config` مسیر فایل کانفیگ مؤثر، تقدم تنظیمات، مسیر دیتابیس، مدل و حالت تأیید مؤثر را نشان می‌دهد؛ کلید API را نمایش نمی‌دهد. این فرمان‌ها فقط وضعیت را می‌خوانند و هیچ‌یک فایل کانفیگ را تغییر نمی‌دهد؛ ویرایش دستی کانفیگ دست‌نخورده می‌ماند.
 - `/context` برآورد توکن به تفکیک منبع، ابزارهای نمایان‌شده و شمار پیام‌های حذف یا خلاصه‌شده در آخرین درخواست نشست را نشان می‌دهد. این برآورد با شمارش واقعی provider یکی نیست.
@@ -111,7 +167,7 @@ yash sessions | log [نشست] | metrics [نشست] | config
 - فایل کانفیگِ درون پوشهٔ کاری خودکار خوانده نمی‌شود.
 - اولویت: flag، بعد فایل، بعد پیش‌فرض. فقط کلیدهایی را بنویسید که عوض می‌کنید.
 - کلید ناشناخته، نوع غلط، یا عدد غیرصحیح یا کمتر از ۱ اجرا را با کد ۱ متوقف می‌کند.
-- کلید API در فایل پذیرفته نمی‌شود. کانفیگ ساده از `YASH_API_KEY` استفاده می‌کند. در کانفیگ `config_version: 2`، `providers` نمایه‌ها و `default_provider` شناسهٔ آغازین را تعیین می‌کند؛ `api_key_env` نام متغیر محیطی هر نمایه است، نه مقدار کلید. نمونه: [`examples/providers.json`](../examples/providers.json). `/model` در TUI امکان انتخاب provider، مدل و میزان reasoning را می‌دهد.
+- کلید API در فایل پذیرفته نمی‌شود. کانفیگ ساده از `YASH_API_KEY` استفاده می‌کند. در کانفیگ `config_version: 2`، `providers` نمایه‌ها و `default_provider` شناسهٔ آغازین را تعیین می‌کند؛ `api_key_env` نام متغیر محیطی هر نمایه است، نه مقدار کلید؛ همان نام در `yash keys` هم به کار می‌رود. نمونه: [`examples/providers.json`](../examples/providers.json). `/model` در TUI امکان انتخاب provider، مدل و میزان reasoning را می‌دهد.
 
 | کلید | پیش‌فرض | معنا |
 |---|---|---|
@@ -211,6 +267,16 @@ events(session_id TEXT, seq INTEGER, ts TEXT, type TEXT, payload TEXT,
 
 `events` فقط append می‌شود. `seq` در هر نشست از صفر و پیوسته است، `ts` زمان ISO-8601 UTC و `payload` متن JSON است. نوع ناشناخته پذیرفته نمی‌شود.
 
+Research mode exposes only `file_system` (`read_file`, `list_dir`, `find`, `code_lookup`, `write_file`), `run_shell`, `run_node`, `web_search`, `web_fetch`, and `ask_user`. `write_file` accepts only `.md`/`.markdown` paths, including the resolved target; other file edits, extensions, memory tools, `git_diff`, and `run_checks` are unavailable. `run_shell` and `run_node` require approval on every call, even with `approval: allow` or a prior session grant. Once approved, scripts can write any file; the Markdown-only restriction does not sandbox scripts. Do not change application code or non-Markdown files. Autopilot planning retains only read-only file tools and `ask_user` and its separate read-only prompt.
+
+`web_search` needs approval once for both backends. It searches Brave with `YASH_BRAVE_API_KEY` from the environment or `yash keys set YASH_BRAVE_API_KEY`, never from config. `web_search_url` defaults to `https://api.search.brave.com/res/v1/web/search`; the key is not forwarded on redirects. Missing key, network errors, timeout, HTTP errors (including 4xx/5xx), or malformed Brave responses trigger `web_search_fallback: "duckduckgo"` by default. The fallback sends the query without the Brave key to `duckduckgo_url` (default `https://html.duckduckgo.com/html/`). Set `web_search_fallback: ""` in trusted config to disable it. The DuckDuckGo HTML scrape is fragile: bot blocking or page changes may break it. Web results are untrusted data; cite URLs. Search queries leave the machine and may reach two third parties. User cancellation makes no fallback request.
+
+Optional self-hosted SearXNG: set `searxng_url` to the instance base URL, for example `"searxng_url": "http://192.168.60.98:8888/"`. The default is empty (disabled). Order: Brave, then SearXNG, then DuckDuckGo. SearXNG is tried only when Brave cannot serve the query, and DuckDuckGo only when SearXNG also fails; a cancel stops before the next backend. YASH calls `<searxng_url>search?q=...&format=json`, so the instance must enable the `json` format under `search.formats` in its `settings.yml`. Zero results (often its own upstream engines timing out) count as a failure and fall through, reported with the unresponsive-engine count only. The URL must be https, or http only for loopback or private IPv4 addresses (10/8, 172.16/12, 192.168/16); http hostnames are rejected. No key or cookie is sent. The approval prompt lists every backend the query may reach. SearXNG forwards queries to its own configured engines.
+
+Installed search CLIs: set `web_search_cli` to an ordered list of `"ddgr"` and/or `"googler"` (default `[]`, off). Each runs after SearXNG and before the DuckDuckGo fallback, only when every earlier backend failed. YASH runs `<name> --json -n <count> -- <query>` from `PATH` without a shell, with the scrubbed environment and the backend timeout. The query is one argument after `--`, so it cannot become a flag. A missing binary, a nonzero exit, invalid JSON, or zero results count as a failure and fall through; errors report only the reason, never the tool output. These tools scrape Google or DuckDuckGo themselves, so they share the scrape's fragility.
+
+`web_fetch` (Research only) fetches one http or https URL and returns readable text: the final URL after redirects, the page title, and the body with scripts, styles, and comments removed and block tags as line breaks. It caps output at `max_output_chars` and responses at 5 MB, sends no cookies or keys, and accepts only text, JSON, or XML content. It does not run JavaScript, so pages built client-side return little text. In Research, `web_fetch` asks for approval on every call, like `run_shell` and `run_node`, even under `approval: allow` or a session grant: a fetched URL can carry workspace data to any host, including hosts on your LAN. `disable` rejects it. Review each URL before approving.
+
 ### رویدادها
 
 | نوع | فیلدهای `payload` |
@@ -258,3 +324,21 @@ events(session_id TEXT, seq INTEGER, ts TEXT, type TEXT, payload TEXT,
 | `avg_ttft_ms` | میانگین زمان تا اولین خروجی مدل |
 | `end_reasons` | شمارش هر `reason` |
 | `tools` | برای هر ابزار: `calls`، `errors`، `ms` |
+
+## Git، تنظیمات مدل و بازپخش Autopilot
+
+- ستون کناری Git در شروع، تغییر اندازه و polling فقط refها، objectها و ایندکس cache‌شده را می‌خواند: شاخه، بالادست و مجموع خطوط **staged**. هرگز `status` یا diff درخت کاری اجرا نمی‌شود. `/git` (فقط حالت Build و با تأیید فعال) پس از تأیید تازه یک نمای درخت کاری می‌دهد و ممکن است filterهای پیکربندی‌شده اجرا شوند.
+- انتخاب تأییدشدهٔ provider، مدل و effort به‌ازای مسیر کاری در `~/.yash/model-choices.json` ذخیره می‌شود، نه در پوشهٔ کاری، و فقط با یکسان بودن شناسهٔ provider، نوع API و endpoint استفاده می‌شود. داده‌های قدیمی SQLite پوشه نادیده گرفته می‌شوند.
+- Autopilot: طرح خوانده و اعتبارسنجی و کامل نمایش داده می‌شود و همان نسخه اجرا می‌شود. در CLI گزینهٔ `--plan-sha256` هش SHA-256 بایت‌های دقیق `PLAN.json` را بررسی می‌کند؛ `--yes` تنها به نسخهٔ خوانده‌شده در لحظهٔ اجرا اعتماد می‌کند و بازبینی قبلی را تأیید نمی‌کند.
+- بازپخش: رویداد `autopilot/end` به‌ترتیب نمایش داده می‌شود. شکست بررسی نهایی «NOT verified» می‌ماند و اجرای بدون رویداد پایان هرگز تأییدشده نشان داده نمی‌شود.
+
+### Sidebar plan progress
+
+- On terminals of at least 80 columns (`WIDE_COLS`), the full-screen chat shows a PLAN section at the bottom of the right sidebar with the tasks in root `PLAN.json`, one row per task: `<indicator> <n> <goal>`. Goals are shown escaped and cut to the sidebar width.
+- Header: `PLAN <done>/<total>`, then ` verified` if the last run ended with reason `done`, or ` stopped` if it ended with any other reason.
+- Indicators (ASCII, safe on legacy conhost): `[x]` done (check passed); `[>]` started in a run that has not ended; `[!]` started but the run ended before the task was done, or saved as `doing` in `PLAN.json`; `[ ]` pending. `[x]` also covers tasks saved as `done`.
+- Source: `autopilot/plan` records `sha256` of the exact `PLAN.json` bytes when the plan comes from the file; ideas generated by the planner have no hash and show nothing here. The section uses `autopilot/task` and `autopilot/end` events from the newest run (by `ts`, then `seq`) with the same hash and workspace path, up to the next `autopilot/start` in that session. A run also matches by `autopilot/end` `plan_sha256`, the bytes its status writes left. After any other edit to `PLAN.json`, only the saved task `status` shows until the plan runs again. Only Autopilot changes status; the model never reports it.
+- **Task status in PLAN.json.** Each task may carry `"status": "todo" | "doing" | "done"`. A missing status means `todo`; any other value makes the plan invalid. Autopilot sets a task to `doing` when it starts and `done` after its check passes, and writes the change back to `PLAN.json` atomically. Other fields keep their values; the file is rewritten with 2-space indentation. A task whose check fails, or whose run is stopped, stays `doing`. On the next run, `done` tasks are skipped without a builder turn, `todo` and `doing` tasks run in order, and the final check always runs. To rebuild a task, set it back to `todo`. Plan mode gives new tasks `todo` and resets a task to `todo` when its goal, acceptance, or check changes. If `PLAN.json` is edited during a run, Autopilot stops saving status, leaves the edit intact, and records `plan_status` in `autopilot/end`. Status writes change the file bytes, so `--plan-sha256` needs the new hash for the next run. Plans generated from an idea in the CLI are never written to disk.
+- Persistence: status comes from the workspace SQLite database (indexed by event type), so it persists across sessions and restarts. A crashed run without `autopilot/end` keeps `[>]` until the same plan runs again.
+- Refresh: `PLAN.json` is read at startup, on resize, and after each turn or Autopilot run, with at most one read at a time; status is re-queried on each plan, task, and end event during a run.
+- The section is hidden on terminals narrower than 80 columns and when `PLAN.json` is missing, unreadable, or invalid. No chat message is shown. When rows run short, it keeps the header and at least one task and shows a window around the active task.

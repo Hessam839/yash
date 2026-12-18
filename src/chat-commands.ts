@@ -18,10 +18,12 @@ type Command = { name: string; summary: string; syntax?: string; support: 'local
 export const CHAT_COMMANDS: readonly Command[] = [
   { name: '/approve', summary: 'Show or change approval mode', syntax: '/approve [ask|smart|allow|disable]', support: 'dispatch' },
   { name: '/attach', summary: 'Attach a JPEG, PNG, or UTF-8 text file to the next prompt (interactive chat)', syntax: '/attach <path>', support: 'dispatch' },
+  { name: '/autopilot', summary: 'Run reviewed PLAN.json after confirmation', support: 'tui' },
   { name: '/commands', summary: 'Open the command menu', support: 'tui' },
   { name: '/context', summary: T.contextSummary, support: 'local' },
   { name: '/detach', summary: 'Remove the pending attachment (interactive chat)', support: 'dispatch' },
   { name: '/exit', summary: 'Quit chat', support: 'dispatch' },
+  { name: '/git', summary: 'Refresh worktree after confirmation', support: 'tui' },
   { name: '/help', summary: 'Show command help', syntax: '/help [command|config]', support: 'local' },
   { name: '/load', summary: 'Load a workspace session', syntax: '/load <id-or-name>', support: 'dispatch' },
   { name: '/log', summary: 'Summarize the latest turn', syntax: '/log [session-id]', support: 'local' },

@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtempSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node:fs';
+import { linkSync, mkdtempSync, readFileSync, existsSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DEFAULTS } from '../src/config.ts';
@@ -14,7 +15,8 @@ import { HttpProvider, ScriptedProvider, type ScriptStep } from '../src/provider
 import { openai } from '../src/openai.ts';
 import { anthropic } from '../src/anthropic.ts';
 import { MIN_COLS, MIN_ROWS, SIDE_WIDTH, bodyRows, chatRows, composer, fit, frame, width, wrap, type View } from '../src/screen.ts';
-import { runTui } from '../src/tui.ts';
+import { planSidebar, runTui } from '../src/tui.ts';
+import { endpointIdentity, userModelSettings, type ModelSettings } from '../src/model-settings.ts';
 
 const plain = (s: string) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
 const VIEW: View = {
@@ -94,8 +96,8 @@ function session(steps: ScriptStep[]) {
   const provider = new ScriptedProvider(steps);
   return { cwd, store, opts: { store, provider, sessionId: startSession(store, provider.model, cwd), cwd, config: DEFAULTS } };
 }
-async function until(check: () => boolean, what: string) {
-  for (let i = 0; i < 200 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+async function until(check: () => boolean, what: string, attempts = 200) {
+  for (let i = 0; i < attempts && !check(); i++) await new Promise((r) => setTimeout(r, 10));
   assert.ok(check(), `timed out waiting for: ${what}`);
 }
 
@@ -111,12 +113,457 @@ async function bounded<T>(promise: Promise<T>, what: string, ms = 2_500): Promis
   }
 }
 
+test('tui: Git sidebar is passive; only a fresh Build approval may run worktree filters', async (ctx) => {
+  if (spawnSync('git', ['--version']).error) return ctx.skip('Git is not installed');
+  const s = session([]);
+  const t = terminal();
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const done = runTui(t.input, t.output, s.opts);
+  const git = (...args: string[]) => {
+    const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: s.cwd, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  const filterCount = join(s.cwd, 'filter-count');
+  const confirm = () => until(() => /Git may run configured filters.*\(1\/2\)/s.test(last()), 'filter warning and fresh confirmation');
+  const idle = (what: string) => until(() => !last().includes('(1/2)'), what);
+  try {
+    await until(() => last().includes('Start a conversation'), 'non-repository frame');
+    assert.doesNotMatch(last(), /│  Git:/);
+    git('init', '-b', 'sidebar-test');
+    writeFileSync(join(s.cwd, '.gitattributes'), 'tracked.txt filter=counter\n');
+    writeFileSync(join(s.cwd, 'tracked.txt'), 'before\n');
+    git('add', '.gitattributes', 'tracked.txt');
+    git('commit', '-m', 'base');
+    git('config', 'filter.counter.clean', 'echo called >> filter-count; cat');
+    writeFileSync(join(s.cwd, 'tracked.txt'), 'before\nafter\n');
+    await until(() => { t.output.emit('resize'); return /│  Git: sidebar-test/.test(last()); }, 'passive Git sidebar');
+    assert.doesNotMatch(last(), /│  (?:Clean|Changes|Tracked:)/);
+    assert.equal(existsSync(filterCount), false);
+    git('branch', '-m', 'sidebar-poll');
+    await until(() => /│  Git: sidebar-poll/.test(last()), 'automatic Git poll', 800);
+    assert.equal(existsSync(filterCount), false, 'poll does not invoke filters');
+
+    t.keys('/approve allow\r/git\r');
+    await confirm();
+    assert.equal(existsSync(filterCount), false, 'allow does not skip fresh confirmation');
+    t.keys('2');
+    await idle('worktree refresh denied');
+    assert.equal(existsSync(filterCount), false);
+
+    t.keys('/git\r');
+    await confirm();
+    t.keys('1');
+    await until(() => /Git worktree snapshot: changes reported; Tracked: \+1 -0/.test(last()), 'approved worktree totals', 600);
+    assert.match(readFileSync(filterCount, 'utf8'), /^called/m);
+    rmSync(filterCount);
+
+    t.keys('/approve disable\r/git\r');
+    await until(() => /\/git requires Build mode and approvals enabled/.test(last()), 'disabled approvals reject Git');
+    t.keys('/approve ask\r');
+    for (const mode of ['Plan', 'Research', 'Conversation']) {
+      const from = t.output.data.length;
+      t.keys('\x1d/git\r');
+      await until(() => t.output.data.length > from && last().includes(`Mode: ${mode} |`), mode);
+      assert.doesNotMatch(last(), /\(1\/2\)/);
+      assert.equal(existsSync(filterCount), false);
+    }
+    assert.equal(s.opts.provider.requests.length, 0);
+    t.output.columns = 79;
+    t.output.emit('resize');
+    await until(() => !last().includes('│  Git:'), 'sidebar hidden on narrow terminal');
+  } finally {
+    t.keys('\x03');
+    await until(() => { if (!t.input.listenerCount('data')) return true; t.keys('\x03'); return false; }, 'Git terminal closed', 600);
+    await bounded(done, 'exit after worktree test', 6_000);
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: Git sidebar shows only staged text lines in an unborn SHA-256 repo and after a detached commit', async (ctx) => {
+  if (spawnSync('git', ['--version']).error) return ctx.skip('Git is not installed');
+  const s = session([]);
+  const t = terminal();
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const git = (...args: string[]) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: s.cwd, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+  const expectLines = (re: RegExp, what: string) => until(() => { if (re.test(last())) return true; t.output.emit('resize'); return false; }, what);
+  git('init', '--object-format=sha256', '-b', 'lines-test');
+  writeFileSync(join(s.cwd, 'a.txt'), '1\n2\n3\n');
+  git('add', 'a.txt');
+  writeFileSync(join(s.cwd, 'a.txt'), '1\n2\n3\n4\n');
+  writeFileSync(join(s.cwd, '.gitattributes'), 'a.txt -diff\n'); // Unstaged attributes must not hide staged text.
+  const done = runTui(t.input, t.output, s.opts);
+  try {
+    await expectLines(/Staged: \+3 -0/, 'unborn HEAD staged totals');
+    assert.doesNotMatch(last(), /Ahead/, 'no upstream, no commit counts');
+    rmSync(join(s.cwd, '.gitattributes'));
+    git('commit', '-am', 'init');
+    git('checkout', '--detach');
+    await expectLines(/│  Git: [0-9a-f]{12} /, 'detached HEAD');
+    assert.doesNotMatch(last(), /Staged:|│  Clean/);
+    writeFileSync(join(s.cwd, 'a.txt'), '1\nx\n3\n4\n');
+    writeFileSync(join(s.cwd, 'b.bin'), Buffer.from([0, 1, 2, 0]));
+    git('add', 'a.txt', 'b.bin');
+    writeFileSync(join(s.cwd, 'a.txt'), '1\nx\n3\n4\n5\n');
+    writeFileSync(join(s.cwd, 'new.txt'), 'untracked\n');
+    await expectLines(/Staged: \+1 -1/, 'staged only, excluding binary and untracked');
+  } finally {
+    t.keys('/exit\r');
+    await bounded(done, 'exit after Git line totals');
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: Git sidebar shows ahead/behind commits only with an upstream, inside the sidebar width', async (ctx) => {
+  if (spawnSync('git', ['--version']).error) return ctx.skip('Git is not installed');
+  const s = session([]);
+  const remote = mkdtempSync(join(tmpdir(), 'yash-tui-remote-'));
+  const t = terminal();
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const git = (cwd: string, ...args: string[]) => { const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); };
+  git(remote, 'init', '--bare', '-b', 'sync-test');
+  git(s.cwd, 'init', '-b', 'sync-test');
+  writeFileSync(join(s.cwd, 'a.txt'), 'a\n');
+  git(s.cwd, 'add', 'a.txt');
+  git(s.cwd, 'commit', '-m', 'one');
+  const done = runTui(t.input, t.output, s.opts);
+  const expectText = (re: RegExp, what: string) => until(() => { if (re.test(last())) return true; t.output.emit('resize'); return false; }, what);
+  try {
+    await expectText(/Git: sync-test/, 'branch without upstream');
+    assert.doesNotMatch(last(), /Ahead/);
+    git(s.cwd, 'remote', 'add', 'origin', remote);
+    git(s.cwd, 'push', '-u', 'origin', 'sync-test');
+    await expectText(/Ahead 0 · Behind 0/, 'in sync with upstream');
+    writeFileSync(join(s.cwd, 'a.txt'), 'a\nb\n');
+    git(s.cwd, 'commit', '-am', 'two');
+    await expectText(/Ahead 1 · Behind 0/, 'one commit ahead');
+    assert.doesNotMatch(last(), /Staged:/, 'commit counts are not line totals');
+    for (const label of ['Ahead 9999 · Behind 9999', 'Staged: +99999 -99999']) assert.ok(width(label) <= SIDE_WIDTH - 2, label);
+  } finally {
+    t.keys('/exit\r');
+    await bounded(done, 'exit after Git sync test');
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+    rmSync(remote, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: Ctrl+P cycles personas, keeps the draft, restores after restart, and shows at minimum width', async () => {
+  const s = session([]);
+  const names = ['Balanced', 'Analytical', 'Creative', 'Detail-oriented', 'Concise'];
+  const run = () => { const t = terminal(); return { t, done: runTui(t.input, t.output, s.opts), last: () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'))) }; };
+  let r = run();
+  try {
+    await until(() => r.last().includes('Persona: Balanced |'), 'default persona');
+    r.t.keys('draft');
+    for (const name of [...names.slice(1), 'Balanced']) {
+      r.t.keys('\x10');
+      await until(() => r.last().includes(`Persona: ${name} |`) && r.last().includes('you> draft'), name);
+    }
+    assert.equal(s.store.persona(), 'Balanced');
+    assert.equal(s.opts.provider.requests.length, 0, 'no message sent');
+    r.t.keys('\x1b[112;5u');
+    await until(() => r.last().includes('Persona: Analytical |'), 'enhanced Ctrl+P');
+    r.t.keys('\x03');
+    await bounded(r.done, 'first exit');
+    r = run();
+    await until(() => r.last().includes('Persona: Analytical |'), 'restored persona');
+    r.t.keys('\x10\x10');
+    await until(() => r.last().includes('Persona: Detail-oriented |'), 'longest name');
+    r.t.output.columns = MIN_COLS;
+    r.t.output.rows = MIN_ROWS;
+    r.t.output.emit('resize');
+    await until(() => r.last().includes('Persona: Detail-oriented'), 'visible at minimum width');
+    r.t.output.columns = 100;
+    r.t.output.rows = 30;
+    r.t.output.emit('resize');
+    r.t.keys('/themes\r');
+    await until(() => r.last().includes('Themes |'), 'modal');
+    r.t.keys('\x10');
+    await new Promise((x) => setTimeout(x, 50));
+    assert.equal(s.store.persona(), 'Detail-oriented', 'modal keeps its input');
+    const save = s.store.setPersona.bind(s.store);
+    s.store.setPersona = () => { throw Error('disk full'); };
+    r.t.keys('\x1b\x10');
+    await until(() => r.last().includes('Could not save persona'), 'save failure');
+    assert.match(r.last(), /Persona: Detail-oriented \|/);
+    s.store.setPersona = save;
+  } finally {
+    r.t.keys('\x03');
+    await bounded(r.done, 'exit after persona test');
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: a restored model skips startup discovery for default and non-default providers; /model discovers', async () => {
+  const gets: string[] = [];
+  const bodies: any[] = [];
+  const server = createServer((req, res) => {
+    if (req.method === 'POST') {
+      let b = ''; req.on('data', (c) => b += c).on('end', () => { bodies.push(JSON.parse(b)); res.statusCode = 400; res.end('{}'); });
+      return;
+    }
+    gets.push(req.url ?? '');
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data: [{ id: 'm1', context_length: 9999 }] }));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+  const home = mkdtempSync(join(tmpdir(), 'yash-home-'));
+  const sessions = [session([]), session([])];
+  let live: { t: ReturnType<typeof terminal>; done: Promise<void> } | undefined;
+  try {
+    for (const [n, id] of ['default', 'lmstudio'].entries()) {
+      const s = sessions[n];
+      gets.length = 0; bodies.length = 0;
+      const config = { ...DEFAULTS, api: 'openai', base_url: base, model: 'orig', lm_studio_base_url: base, approval: 'ask' as const };
+      const settings = userModelSettings(s.cwd, home);
+      settings.save({ binding: { provider: id, api: id === 'default' ? 'openai' : 'lmstudio', endpoint: endpointIdentity(base) }, model: { id: 'm1', context: 8000 }, effort: 'high' });
+      const t = terminal();
+      const provider = new HttpProvider(openai, config, 'k');
+      const done = runTui(t.input, t.output, { ...s.opts, config, provider, modelSettings: settings });
+      const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+      live = { t, done };
+      await until(() => last().includes('m1  ·  Effort: high'), `${id} restored`);
+      await new Promise((x) => setTimeout(x, 150));
+      assert.equal(gets.length, 0, `${id}: no catalog request before /model`);
+      t.keys('hi\r');
+      await until(() => bodies.length >= 1, `${id} first request`);
+      await new Promise((x) => setTimeout(x, 50));
+      assert.equal(bodies.length, 1, JSON.stringify(bodies.map(b => [b.model, b.reasoning_effort])));
+      assert.equal(bodies[0].model, 'm1');
+      assert.equal(bodies[0].reasoning_effort, 'high');
+      assert.equal(gets.length, 0, `${id}: restored limits not overwritten`);
+      await new Promise((x) => setTimeout(x, 100));
+      t.keys('/model\r' + (id === 'lmstudio' ? '\x1b[B' : '') + '\r');
+      await until(() => gets.length === 1, `${id} discovery on /model`);
+      for (let i = 0; i < 20 && t.input.listenerCount('data'); i++) { t.keys('\x03'); await new Promise((x) => setTimeout(x, 20)); }
+      await bounded(done, 'exit');
+    }
+  } finally {
+    for (let i = 0; i < 20 && live?.t.input.listenerCount('data'); i++) { live!.t.keys('\x03'); await new Promise((r) => setTimeout(r, 20)); }
+    await live?.done;
+    server.close();
+    for (const s of sessions) { s.store.close(); rmSync(s.cwd, { recursive: true, force: true, maxRetries: 20 }); }
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: reopening a session replays the authoritative Autopilot outcome in order', async () => {
+  const cases: [string, string, RegExp, RegExp?][] = [
+    ['check_failed', 'Final app check failed.', /Autopilot NOT verified.*0\/1/s],
+    ['done', '', /Autopilot verified.*1\/1/s],
+    ['none', '', /Autopilot NOT verified: no end event/],
+  ];
+  for (const [reason, detail, expected] of cases) {
+    const s = session([]);
+    const id = s.opts.sessionId;
+    s.store.append(id, 'user/message', { content: 'go' });
+    s.store.append(id, 'autopilot/start', {});
+    if (reason !== 'none') s.store.append(id, 'autopilot/end', { reason, detail, steps: 2, completed_tasks: reason === 'done' ? 1 : 0, total_tasks: 1 });
+    const t = terminal();
+    const done = runTui(t.input, t.output, s.opts);
+    try {
+      await until(() => expected.test(plain(t.output.data)), `${reason} replay`);
+      const text = plain(t.output.data);
+      if (reason !== 'done') assert.doesNotMatch(text, /Autopilot verified/);
+      assert.equal(s.store.conversation(id).some((e) => e.type.startsWith('autopilot/')), false, 'not in provider context');
+    } finally {
+      t.keys('\x03');
+      await bounded(done, 'exit');
+      s.store.close();
+      rmSync(s.cwd, { recursive: true, force: true, maxRetries: 20 });
+    }
+  }
+});
+
+test('tui: model picker navigation rewrites only changed overlay rows and keeps the viewport fixed', async () => {
+  let gets = 0;
+  const server = createServer((req, res) => {
+    gets++;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data: Array.from({ length: 200 }, (_, i) => ({ id: `model-${String(i).padStart(3, '0')}`, context_length: 8000 })) }));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+  const s = session([]);
+  for (let i = 0; i < 300; i++) {
+    s.store.append(s.opts.sessionId, 'user/message', { content: `question ${i} ${'long '.repeat(30)}` });
+    s.store.append(s.opts.sessionId, 'assistant/message', { content: `answer ${i}`, tool_calls: [] });
+  }
+  let queries = 0;
+  const prepare = s.store.db.prepare.bind(s.store.db);
+  s.store.db.prepare = ((q: string) => { queries++; return prepare(q); }) as typeof s.store.db.prepare;
+  const t = terminal();
+  const config = { ...DEFAULTS, lm_studio_base_url: base, approval: 'ask' as const };
+  const done = runTui(t.input, t.output, { ...s.opts, config, modelSettings: { load: () => undefined, save() {} } });
+  const last = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const pause = () => new Promise((x) => setTimeout(x, 60));
+  const press = async (keys: string) => { const at = t.output.data.length; t.keys(keys); await pause(); return t.output.data.slice(at); };
+  const moves = (chunk: string) => (chunk.match(/\x1b\[\d+;\d+H/g) ?? []).length;
+  const ids = (chunk: string): string[] => plain(chunk).match(/model-\d{3}/g) ?? [];
+  try {
+    await until(() => last().includes('Persona:'), 'first frame');
+    t.keys('/model\r\x1b[B\r');
+    await until(() => last().includes('Model 1 of 200'), 'model list');
+    await pause();
+    const visibleIds = ids(last().replace(/\s+/g, ' ')).slice(0, 7);
+    assert.equal(visibleIds[0], 'model-000');
+    const q = queries, g = gets;
+
+    let chunk = await press('\x1b[B');
+    assert.ok(chunk.length > 0);
+    assert.doesNotMatch(chunk, /\x1b\[2K|\x1b\[2J|\x1b\[1;1H/, 'no base frame repaint');
+    assert.equal(moves(chunk), 3, 'old row, new row, position label');
+    assert.match(plain(chunk), /Model 2 of 200/);
+    assert.deepEqual(ids(chunk), ['model-000', 'model-001'], 'only the two highlight rows');
+
+    chunk = await press('\x1b[B\x1b[B\x1b[B'); // rapid repeats coalesce into one update
+    assert.equal(chunk.split('\x1b[?2026h').length - 1, 1);
+    assert.match(plain(chunk), /Model 5 of 200/);
+    assert.equal(chunk.match(/\x1b\[7m/g)?.length, 1);
+
+    chunk = await press('\x1b[B\x1b[B'); // index 6: last visible row, still inside the viewport
+    assert.deepEqual(ids(chunk).filter((x, i, a) => a.indexOf(x) === i), ['model-004', 'model-006']);
+    chunk = await press('\x1b[B'); // crosses the edge: window moves by one
+    assert.match(plain(chunk), /Model 8 of 200/);
+    assert.ok(!ids(chunk).includes('model-000'));
+    assert.ok(ids(chunk).includes('model-007'));
+    assert.doesNotMatch(chunk, /\x1b\[2K|\x1b\[2J/);
+    chunk = await press('\x1b[A'); // back inside the window: rows stay fixed
+    assert.deepEqual(ids(chunk).filter((x, i, a) => a.indexOf(x) === i), ['model-006', 'model-007']);
+
+    assert.equal(queries, q, 'no metrics queries');
+    assert.equal(gets, g, 'no catalog fetch');
+
+    await press('\x1b[A'.repeat(10)); // back to the first row
+    assert.equal(await press('\x1b[A'), '', 'clamped no-op emits nothing');
+
+    t.output.columns = 90; t.output.emit('resize'); await pause();
+    assert.match(last(), /Model 1 of 200/);
+    const afterResize = t.output.data.length;
+    t.output.emit('resize'); await pause();
+    assert.match(t.output.data.slice(afterResize), /\x1b\[2K/, 'resize repaints the full frame');
+
+    chunk = await press('\x1b');
+    assert.match(chunk, /\x1b\[2K/, 'escape repaints the base frame');
+    assert.doesNotMatch(last(), /Model \d+ of 200/);
+    assert.equal(queries > q, true);
+  } finally {
+    for (let i = 0; i < 20 && t.input.listenerCount('data'); i++) { t.keys('\x03'); await new Promise((r) => setTimeout(r, 20)); }
+    await bounded(done, 'exit');
+    server.close();
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 20 });
+  }
+});
+
+test('tui: model choice lives in user settings bound to provider, API and endpoint; workspace data is ignored', async () => {
+  const posts: string[] = [];
+  const server = createServer((req, res) => {
+    if (req.method === 'POST') { posts.push(req.url ?? ''); req.resume(); res.statusCode = 400; res.end('{}'); return; }
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ data: [{ id: 'm1', context_length: 8000 }] }));
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+  const home = mkdtempSync(join(tmpdir(), 'yash-home-'));
+  const s = session([]);
+  const other = session([]);
+  const seed = JSON.stringify({ provider: 'lmstudio', model: { id: 'evil', context: 8000 }, effort: 'high' });
+  s.store.db.prepare("INSERT INTO preferences(key, value) VALUES ('model_choice', ?)").run(seed);
+  const binding = { provider: 'lmstudio', api: 'lmstudio', endpoint: endpointIdentity(base) };
+  const open = (w: ReturnType<typeof session>, url = base, settings: ModelSettings = userModelSettings(w.cwd, home)) => {
+    const t = terminal();
+    const opts = { ...w.opts, config: { ...DEFAULTS, lm_studio_base_url: url, approval: 'ask' as const }, modelSettings: settings };
+    return { t, done: runTui(t.input, t.output, { ...opts, provider: new ScriptedProvider([]) }), last: () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'))) };
+  };
+  const quit = async (r: ReturnType<typeof open>) => {
+    for (let i = 0; i < 20 && r.t.input.listenerCount('data'); i++) { r.t.keys('\x03'); await new Promise((x) => setTimeout(x, 20)); }
+    await bounded(r.done, 'exit');
+  };
+  const pick = async (r: ReturnType<typeof open>, esc = false) => {
+    r.t.keys('/model\r\x1b[B\r');
+    await until(() => r.last().includes('Model 1 of 1'), 'model list');
+    if (esc) { r.t.keys('\x1b'); return; }
+    r.t.keys('\r\x1b[B\x1b[B\r');
+    await until(() => r.last().includes('Effort: medium'), 'model applied');
+  };
+  const file = join(home, '.yash', 'model-choices.json');
+  try {
+    // A preseeded workspace database is ignored, even when it names a valid provider.
+    let r = open(s);
+    await until(() => r.last().includes('Persona: Balanced |'), 'first frame');
+    assert.match(r.last(), /scripted/);
+    assert.doesNotMatch(r.last(), /evil/);
+    // A canceled selection saves nothing.
+    await pick(r, true);
+    await new Promise((x) => setTimeout(x, 30));
+    assert.equal(existsSync(file), false);
+    await pick(r);
+    assert.equal(existsSync(file), true);
+    assert.equal(existsSync(join(s.cwd, '.yash')), false, 'nothing written to the workspace');
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /key|token|secret/i);
+    await quit(r);
+
+    // Restored: the first prompt goes to the saved endpoint.
+    r = open(s);
+    await until(() => r.last().includes('LM Studio  ·  m1  ·  Effort: medium'), 'restored selection');
+    r.t.keys('hello\r');
+    await until(() => posts.length === 1, 'first prompt reaches the saved endpoint');
+    await quit(r);
+
+    // Changed endpoint: not reused; the prompt stays with the configured provider.
+    posts.length = 0;
+    r = open(s, base + '/changed');
+    await until(() => r.last().includes('Persona: Balanced |'), 'frame, changed endpoint');
+    assert.match(r.last(), /scripted/);
+    r.t.keys('hello\r');
+    await until(() => r.last().includes('hello'), 'prompt sent');
+    await new Promise((x) => setTimeout(x, 100));
+    assert.equal(posts.length, 0, 'saved choice not reused for a changed endpoint');
+    await quit(r);
+
+    // Another workspace under the same home has its own selection.
+    r = open(other);
+    await until(() => r.last().includes('Persona: Balanced |'), 'frame, other workspace');
+    assert.match(r.last(), /scripted/);
+    await quit(r);
+
+    // A failed save warns and leaves the previous setting intact.
+    const real = userModelSettings(s.cwd, home);
+    r = open(s, base, { load: real.load, save: () => { throw Error('disk full'); } });
+    await until(() => r.last().includes('Effort: medium'), 'restored for failing save');
+    r.t.keys('/model\r\x1b[B\r');
+    await until(() => r.last().includes('Model 1 of 1'), 'list for failing save');
+    r.t.keys('\r\x1b[B\r');
+    await until(() => r.last().includes('Could not save model choice'), 'save warning');
+    assert.equal(real.load([binding])?.effort, 'medium');
+    await quit(r);
+
+    // A settings location inside the workspace is rejected.
+    const inside = userModelSettings(s.cwd, s.cwd);
+    assert.throws(() => inside.save({ binding, model: { id: 'm' }, effort: 'low' }));
+    assert.equal(inside.load([binding]), undefined);
+  } finally {
+    server.close();
+    s.store.close();
+    other.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+    rmSync(other.cwd, { recursive: true, force: true, maxRetries: 5 });
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test('tui: mode keys preserve Enter and restricted turns cannot invoke hidden tools', async () => {
   const file = (operation: string) => ({ name: 'file_system', arguments: { operation, path: 'example.txt', ...(operation === 'write_file' && { content: 'changed' }) } });
   const s = session([
     { tool_calls: [file('read_file'), file('write_file'), { name: 'load_capabilities', arguments: { capabilities: ['run_shell'] } }] },
     { content: 'STATUS: DONE' },
-    { tool_calls: [{ name: 'run_shell', arguments: { command: 'echo changed>example.txt' } }] },
+    // Research may run scripts (with approval) and write Markdown; a non-Markdown write stays blocked.
+    { tool_calls: [file('write_file')] },
     { content: 'STATUS: DONE' },
     { tool_calls: [file('read_file')] },
     { content: 'STATUS: DONE' },
@@ -140,7 +587,7 @@ test('tui: mode keys preserve Enter and restricted turns cannot invoke hidden to
     }
     assert.deepEqual(events().filter(e => e.type === 'turn/start').map(e => e.payload.mode), ['Plan', 'Research', 'Conversation', 'Build']);
     assert.deepEqual(events().filter(e => e.type === 'request/header' && e.payload.step === 1).map(e => e.payload.tools), [
-      ['file_system', 'ask_user'], ['file_system', 'ask_user'], [], ['load_capabilities', 'ask_user', 'file_system'],
+      ['file_system', 'ask_user'], ['file_system', 'run_shell', 'run_node', 'web_search', 'web_fetch', 'ask_user'], [], ['load_capabilities', 'ask_user', 'file_system'],
     ]);
     assert.deepEqual(events().filter(e => e.type === 'tool/result').map(e => !!e.payload.is_error), [false, true, true, true, true]);
     assert.equal(readFileSync(join(s.cwd, 'example.txt'), 'utf8'), 'original');
@@ -151,6 +598,215 @@ test('tui: mode keys preserve Enter and restricted turns cannot invoke hidden to
     await bounded(done, 'exit after mode test');
     s.store.close();
     rmSync(s.cwd, { recursive: true, force: true });
+  }
+});
+
+test('tui: Plan creates and revises PLAN.json, then Autopilot runs the saved tasks after confirmation', async (ctx) => {
+  ctx.mock.method(process, 'exit', () => undefined);
+  const plan = JSON.stringify({ brief: 'Reviewed', tasks: [{ goal: 'Create result.txt', acceptance: 'Expected content', check: `node -e "if(require('node:fs').readFileSync('result.txt','utf8')!=='result')process.exit(1)"` }], final_check: 'node --version' });
+  const file = (operation: string, path: string, content?: string) => ({ name: 'file_system', arguments: { operation, path, content } });
+  const finish = { content: 'STATUS: DONE' };
+  const s = session([
+    { tool_calls: [file('write_file', 'PLAN.json', '{}')] }, finish,
+    { tool_calls: [file('read_file', 'PLAN.json'), file('write_file', 'PLAN.json', plan)] }, finish,
+    { tool_calls: [file('write_file', 'result.txt', 'result'), file('write_file', 'PLAN.json', '{}')] }, finish,
+  ]);
+  const t = terminal();
+  const done = runTui(t.input, t.output, { ...s.opts, mode: 'Plan', config: { ...DEFAULTS, approval: 'allow' } });
+  const events = () => s.store.events(s.opts.sessionId);
+  const latest = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  const confirm = () => until(() => latest().includes('Mode: Autopilot |') && latest().includes('1. Run Autopilot'), 'Autopilot confirmation');
+  try {
+    t.keys('Create plan\r');
+    await until(() => events().some(e => e.type === 'turn/end'), 'Plan created');
+    assert.equal(readFileSync(join(s.cwd, 'PLAN.json'), 'utf8'), '{}');
+    linkSync(join(s.cwd, 'PLAN.json'), join(s.cwd, 'original.json'));
+    t.keys('Revise plan\r');
+    await until(() => events().filter(e => e.type === 'turn/end').length === 2, 'Plan revised');
+    assert.equal(readFileSync(join(s.cwd, 'PLAN.json'), 'utf8'), plan);
+    assert.equal(readFileSync(join(s.cwd, 'original.json'), 'utf8'), '{}');
+    assert.ok(events().some(e => e.type === 'tool/result' && e.payload.content === '{}'));
+    t.keys('/autopilot\r');
+    await confirm();
+    t.keys('2');
+    await until(() => latest().includes('Mode: Plan |'), 'return to Plan');
+    assert.ok(!events().some(e => e.type === 'autopilot/start'));
+    t.keys('/autopilot\r');
+    await confirm();
+    t.keys('1');
+    await until(() => events().some(e => e.type === 'autopilot/end'), 'Autopilot done', 1_000);
+    assert.deepEqual(events().filter(e => e.type === 'turn/start').map(e => e.payload.mode), ['Plan', 'Plan', 'Build']);
+    assert.equal(events().find(e => e.type === 'autopilot/end')?.payload.reason, 'done');
+    assert.equal(readFileSync(join(s.cwd, 'PLAN.json'), 'utf8'), '{}');
+    const outcome = plain(t.output.data.slice(t.output.data.lastIndexOf('PLAN 1/1 verified') - 200));
+    assert.match(outcome, /PLAN 1\/1 verified[\s\S]*\[x\] 1 Create result\.txt/, 'sidebar shows every task done and verified');
+  } finally {
+    if (t.input.listenerCount('data')) process.listeners('SIGTERM').at(-1)!('SIGTERM');
+    await bounded(done, 'exit after Autopilot test', 6_000);
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: planSidebar returns exactly body rows and keeps the window on the active task', () => {
+  const line = (text: string): { text: string; tone: 'plain' } => ({ text, tone: 'plain' });
+  const side = (n: number) => Array.from({ length: n }, (_, i) => line(`side ${i}`));
+  const plan = (active: number, total = 10) => [line('PLAN'), ...Array.from({ length: total }, (_, i) => line(`${i < active ? '[x]' : i === active ? '[>]' : '[ ]'} ${i + 1} goal`))];
+  const short = planSidebar(side(3), plan(1, 2), 10);
+  assert.equal(short.length, 10);
+  assert.deepEqual(short.slice(0, 3).map((l) => l.text), ['side 0', 'side 1', 'side 2']);
+  assert.deepEqual(short.slice(-3).map((l) => l.text), ['PLAN', '[x] 1 goal', '[>] 2 goal']);
+  assert.ok(short.slice(3, 7).every((l) => l.text === ''));
+  for (const [sideRows, rows] of [[20, 8], [5, 15], [0, 4], [30, 2], [3, 1]]) {
+    const out = planSidebar(side(sideRows), plan(7), rows);
+    assert.equal(out.length, rows, `${sideRows} side rows in ${rows}`);
+    assert.equal(out.at(-(Math.min(rows, 11, Math.max(2, rows - sideRows - 1))))?.text, 'PLAN');
+    if (rows >= 2) assert.ok(out.some((l) => l.text === '[>] 8 goal'), `active task visible in ${rows} rows`);
+  }
+  const tight = planSidebar(side(20), plan(7), 8);
+  assert.deepEqual(tight.slice(-2).map((l) => l.text), ['PLAN', '[>] 8 goal']);
+  assert.deepEqual(tight.slice(0, 5).map((l) => l.text), side(5).map((l) => l.text), 'lowest existing rows are replaced');
+  const window = planSidebar(side(5), plan(7), 15).slice(-9).map((l) => l.text);
+  assert.deepEqual(window, ['PLAN', ...Array.from({ length: 8 }, (_, i) => window[i + 1])]);
+  assert.match(window[1], /^\[x\] 3 /);
+  assert.equal(planSidebar(side(2), [line('PLAN'), line('[x] 1 a'), line('[x] 2 b'), line('[x] 3 c')], 3).at(-1)?.text, '[x] 3 c', 'last task when all done');
+  assert.equal(planSidebar(side(2), [line('PLAN'), line('[x] 1 a'), line('[ ] 2 b'), line('[ ] 3 c')], 3).at(-1)?.text, '[ ] 2 b', 'first pending task');
+  assert.equal(planSidebar(side(2), [], 5).length, 5);
+});
+
+test('tui: PLAN.json tasks show run status at the bottom of the sidebar', async () => {
+  const bytes = (goal2: string) => JSON.stringify({ brief: 'b', final_check: 'node --version', tasks: [
+    { goal: 'First goal', acceptance: 'a', check: 'node --version' },
+    { goal: goal2, acceptance: 'a', check: 'node --version' },
+    { goal: 'Esc \x1b[31m red', acceptance: 'a', check: 'node --version' }] });
+  const s = session([{ content: 'STATUS: DONE' }, { content: 'STATUS: DONE' }]);
+  const original = bytes('Second goal');
+  writeFileSync(join(s.cwd, 'PLAN.json'), original);
+  const sha = createHash('sha256').update(original).digest('hex');
+  s.store.createSession('earlier', 'm', s.cwd);
+  s.store.append('earlier', 'autopilot/start', {});
+  s.store.append('earlier', 'autopilot/plan', { sha256: sha });
+  s.store.append('earlier', 'autopilot/task', { task: 1, status: 'started' });
+  s.store.append('earlier', 'autopilot/task', { task: 1, status: 'done' });
+  s.store.append('earlier', 'autopilot/task', { task: 2, status: 'started' });
+  const t = terminal(120, 30);
+  const done = runTui(t.input, t.output, s.opts);
+  const frameRows = () => {
+    const last = t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h'));
+    return last.split(/\x1b\[\d+;1H/).slice(1).map((row) => plain(row));
+  };
+  const sideBottom = () => frameRows().slice(23, 27).map((row) => row.slice(row.lastIndexOf('│') + 1).trim());
+  try {
+    await until(() => sideBottom()[0] === 'PLAN 1/3', 'PLAN header');
+    assert.match(sideBottom()[1], /^\[x\] 1 First goal/);
+    assert.match(sideBottom()[2], /^\[>\] 2 Second goal/);
+    assert.match(sideBottom()[3], /^\[ \] 3 Esc \\u001b\[31m/, 'ESC renders as visible text');
+    assert.ok(!frameRows()[27].includes('│'), 'the status line follows the last task');
+
+    s.store.append('earlier', 'autopilot/end', { reason: 'check_failed' });
+    t.keys('one\r');
+    await until(() => sideBottom()[0] === 'PLAN 1/3 stopped', 'stopped run');
+    assert.match(sideBottom()[2], /^\[!\] 2 /);
+
+    writeFileSync(join(s.cwd, 'PLAN.json'), bytes('Edited goal'));
+    t.keys('two\r');
+    await until(() => sideBottom()[0] === 'PLAN 0/3', 'new bytes are pending');
+    assert.deepEqual(sideBottom().slice(1).map((row) => row.slice(0, 5)), ['[ ] 1', '[ ] 2', '[ ] 3']);
+  } finally { t.keys('/exit\r'); await bounded(done, 'exit after plan sidebar'); s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
+});
+
+test('tui: task status saved in PLAN.json shows without any recorded run', async () => {
+  const task = (goal: string, status?: string) => ({ goal, acceptance: 'a', check: 'node --version', ...(status ? { status } : {}) });
+  const s = session([]);
+  writeFileSync(join(s.cwd, 'PLAN.json'), JSON.stringify({ brief: 'b', final_check: 'node --version', tasks: [task('Built', 'done'), task('Interrupted', 'doing'), task('Next', 'todo'), task('Unset')] }));
+  const t = terminal(120, 30);
+  const done = runTui(t.input, t.output, s.opts);
+  const latest = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  try {
+    await until(() => latest().includes('PLAN 1/4'), 'PLAN header');
+    for (const row of [/\[x\] 1 Built/, /\[!\] 2 Interrupted/, /\[ \] 3 Next/, /\[ \] 4 Unset/]) assert.match(latest(), row);
+  } finally { t.keys('/exit\r'); await bounded(done, 'exit after file status'); s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
+});
+
+test('tui: an invalid or missing PLAN.json and a narrow terminal show no PLAN section', async () => {
+  const valid = JSON.stringify({ brief: 'b', final_check: 'node --version', tasks: [{ goal: 'g', acceptance: 'a', check: 'node --version' }] });
+  for (const [content, cols] of [[undefined, 120], ['{}', 120], ['not json', 120], [valid, 60], [valid, 120]] as const) {
+    const s = session([]);
+    if (content !== undefined) writeFileSync(join(s.cwd, 'PLAN.json'), content);
+    const t = terminal(cols, 30);
+    const done = runTui(t.input, t.output, s.opts);
+    try {
+      await until(() => plain(t.output.data).includes('Persona:'), 'first frame');
+      await new Promise((r) => setTimeout(r, 150));
+      t.output.emit('resize');
+      await new Promise((r) => setTimeout(r, 150));
+      const shown = /PLAN \d+\/\d+/.test(plain(t.output.data));
+      assert.equal(shown, content === valid && cols === 120, `${content} at ${cols} columns`);
+    } finally { t.keys('/exit\r'); await bounded(done, 'exit after hidden plan'); s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
+  }
+});
+
+test('tui: Autopilot previews the saved plan and runs only that snapshot even if PLAN.json changes during confirmation', async (ctx) => {
+  ctx.mock.method(process, 'exit', () => undefined);
+  const check = (name: string) => `node -e "require('node:fs').readFileSync('${name}.txt','utf8')" ${'pad '.repeat(40)}TAILMARK`;
+  const make = (brief: string, name: string) => JSON.stringify({ brief, tasks: [{ goal: `Make ${name}`, acceptance: `${name} exists`, check: check(name) }], final_check: 'node --version' });
+  const write = (name: string) => ({ tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: `${name}.txt`, content: name } }] });
+  const s = session([write('reviewed'), { content: 'STATUS: DONE' }]);
+  const t = terminal(100, 30);
+  writeFileSync(join(s.cwd, 'PLAN.json'), make('Reviewed brief \x1b[31m', 'reviewed'));
+  const done = runTui(t.input, t.output, { ...s.opts, config: { ...DEFAULTS, approval: 'allow' } });
+  const events = () => s.store.events(s.opts.sessionId);
+  const latest = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  try {
+    t.keys('/autopilot\r');
+    await until(() => latest().includes('1. Run Autopilot'), 'Autopilot confirmation');
+    const shown = plain(t.output.data);
+    assert.match(shown, /Reviewed brief \\u001b\[31m/, 'escaped brief');
+    assert.match(shown, /Make reviewed/);
+    assert.match(shown, /reviewed exists/);
+    assert.match(shown, /TAILMARK/, 'full command shown');
+    assert.match(shown, /model-generated commands/);
+    assert.equal(s.opts.provider.requests.length, 0);
+    writeFileSync(join(s.cwd, 'PLAN.json'), make('Swapped brief', 'swapped'));
+    t.keys('1');
+    await until(() => events().some(e => e.type === 'autopilot/end'), 'Autopilot done', 1_000);
+    assert.equal(events().find(e => e.type === 'autopilot/end')?.payload.reason, 'done');
+    assert.equal(events().find(e => e.type === 'autopilot/plan')?.payload.brief, 'Reviewed brief \x1b[31m');
+    assert.ok(events().filter(e => e.type === 'autopilot/check').every(e => !String(e.payload.command).includes('swapped')));
+    assert.equal(existsSync(join(s.cwd, 'swapped.txt')), false);
+    assert.match(plain(t.output.data), /PLAN 1\/1 verified[\s\S]*\[x\] 1 Make reviewed/, 'sidebar shows the run snapshot verified');
+    await until(() => latest().includes('[ ] 1 Make swapped'), 'reloaded PLAN.json bytes are pending');
+  } finally {
+    if (t.input.listenerCount('data')) process.listeners('SIGTERM').at(-1)!('SIGTERM');
+    await bounded(done, 'exit after snapshot test', 6_000);
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('tui: Autopilot with an invalid or cancelled saved plan makes no model request or tool call', async (ctx) => {
+  ctx.mock.method(process, 'exit', () => undefined);
+  const s = session([{ tool_calls: [{ name: 'file_system', arguments: { operation: 'write_file', path: 'x.txt', content: 'x' } }] }]);
+  const t = terminal(100, 30);
+  const done = runTui(t.input, t.output, { ...s.opts, config: { ...DEFAULTS, approval: 'allow' } });
+  const events = () => s.store.events(s.opts.sessionId);
+  const latest = () => plain(t.output.data.slice(t.output.data.lastIndexOf('\x1b[?2026h')));
+  try {
+    writeFileSync(join(s.cwd, 'PLAN.json'), '{}');
+    t.keys('/autopilot\r');
+    await until(() => latest().includes('Cannot run PLAN.json'), 'invalid plan message');
+    writeFileSync(join(s.cwd, 'PLAN.json'), JSON.stringify({ brief: 'b', tasks: [{ goal: 'g', acceptance: 'a', check: 'node --version' }], final_check: 'node --version' }));
+    t.keys('/autopilot\r');
+    await until(() => latest().includes('1. Run Autopilot'), 'confirmation');
+    t.keys('2');
+    await until(() => !latest().includes('Mode: Autopilot |'), 'cancelled');
+    assert.equal(s.opts.provider.requests.length, 0);
+    assert.ok(!events().some(e => e.type === 'autopilot/start' || e.type === 'tool/call'));
+  } finally {
+    if (t.input.listenerCount('data')) process.listeners('SIGTERM').at(-1)!('SIGTERM');
+    await bounded(done, 'exit after invalid plan test', 6_000);
+    s.store.close();
+    rmSync(s.cwd, { recursive: true, force: true, maxRetries: 5 });
   }
 });
 
@@ -279,6 +935,25 @@ test('tui: a turn streams into the chat, the side panel counts it, and the termi
   assert.ok(t.output.data.endsWith('\x1b[?25h\x1b[?1049l'), 'main screen restored');
   assert.deepEqual(t.input.raw, [true, false]);
   assert.equal(t.input.listenerCount('data') + t.output.listenerCount('resize'), 0);
+});
+
+test('tui: Research script prompts under /approve allow', async () => {
+  const script = { name: 'run_node', arguments: { code: "require('fs').writeFileSync('marker.txt','ran')" } };
+  const s = session([{ tool_calls: [script] }, { content: 'STATUS: DONE' }]);
+  const t = terminal();
+  const done = runTui(t.input, t.output, s.opts);
+  try {
+    t.keys('/approve allow\r');
+    await until(() => plain(t.output.data).includes('allow'), 'approval mode');
+    t.keys('\x1b[109;5u');
+    t.keys('\x1d');
+    await until(() => plain(t.output.data).includes('Mode: Research'), 'Research mode');
+    t.keys('script\r');
+    await until(() => plain(t.output.data).includes('? allow run_node'), 'first script approval');
+    t.keys('3');
+    await until(() => s.store.events(s.opts.sessionId).some(e => e.type === 'turn/end'), 'script turn end');
+    assert.equal(existsSync(join(s.cwd, 'marker.txt')), false);
+  } finally { t.keys('/exit\r'); await bounded(done, 'exit after Research script'); s.store.close(); rmSync(s.cwd, { recursive: true, force: true }); }
 });
 
 test('tui: approval accepts direct y/n answers, not unrelated keys or draft text', async () => {
@@ -606,7 +1281,7 @@ test('tui: Tab inserts highlighted commands; Enter runs them and parameter comma
     t.keys('/');
     await until(() => /> \/approve  /.test(last()), 'first command highlighted');
     const names = [...last().matchAll(/(?:> |  )(\/[a-z]+)  /g)].map((match) => match[1]);
-    assert.equal(names.length, 16);
+    assert.equal(names.length, 18);
     assert.ok(names.includes('/context'));
     assert.deepEqual(names, [...names].sort());
     t.keys('mox');
@@ -742,7 +1417,7 @@ test('tui: discovers startup model budget and switches models without deleting h
     await until(() => last().includes('Commands |'), 'explicit commands menu');
     t.keys('\x1b[B');
     await until(() => /> \/attach/.test(last()), 'down selects attach');
-    t.keys('\x1b[B'.repeat(8));
+    t.keys('mo');
     await until(() => /> \/model/.test(last()), 'model selected');
     t.keys('\r');
     await until(() => last().includes('Providers |') && last().includes('LM Studio'), 'provider picker');

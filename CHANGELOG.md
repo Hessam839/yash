@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-- Add Build, Plan, Research, and Conversation modes to full-screen chat. Show the active mode in the footer and cycle with Ctrl+M (Ctrl+] on legacy terminals). Plan and Research use read-only workspace tools; Conversation uses none.
+- Add task `status` (`todo`, `doing`, `done`) to PLAN.json. Autopilot saves it after each task and skips `done` tasks on later runs, so a rerun resumes where the last one stopped. Status is never written over an edit made during the run. The sidebar plan progress also reads saved status.
+- Add Research `web_fetch` for reading one page as text, with approval on every call. Add optional `web_search_cli` backends (`ddgr`, `googler`) run from `PATH` without a shell, after SearXNG and before DuckDuckGo.
+- Add optional self-hosted SearXNG to `web_search` with `searxng_url` (empty by default). It runs after Brave and before the DuckDuckGo fallback, through its `format=json` API, with http allowed only for loopback or private IPv4 addresses.
+- Show plan progress at the bottom of the full-screen sidebar on terminals at least 80 columns wide: `PLAN.json` tasks with `[x]` done, `[>]` in progress, `[!]` failed, and `[ ]` pending. Status comes from the newest Autopilot run of the exact `PLAN.json` bytes (SHA-256 now recorded in `autopilot/plan`), persists in the workspace database, and resets to pending when the file changes. Hidden when `PLAN.json` is missing or invalid.
+- Add an encrypted key store managed with `yash keys set|list|remove`. Keys live in `<home>/.yash/secrets.json`, encrypted with AES-256-GCM under a master key protected by DPAPI (Windows), the login Keychain (macOS), or the Secret Service (Linux). Environment variables still win; the store is used only when a variable is unset. Values are entered by hidden prompt or stdin, never arguments, and loaded keys are redacted from session events.
+- Add Build, Plan, Research, and Conversation modes to full-screen chat. Show the active mode in the footer and cycle with Ctrl+M (Ctrl+] on legacy terminals). Plan uses workspace reads and PLAN.json writes; Conversation uses no tools.
+- Add Research `web_search` using Brave (`YASH_BRAVE_API_KEY` from environment or `yash keys`) with a configurable `web_search_fallback` DuckDuckGo HTML scrape; `web_search_url` and `duckduckgo_url` select trusted endpoints. Research can save Markdown via `write_file`; `run_shell` and `run_node` always prompt. Approved scripts can still write any file. Queries may reach two third parties; the scrape may be blocked or break.
 
 ## 1.3.0
 

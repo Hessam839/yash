@@ -71,18 +71,25 @@ export class HttpProvider implements Provider {
   private readonly outputCap: number;
   private wire: Wire;
   private config: Config;
-  private apiKey: string;
+  private keySource: string | (() => Promise<string>);
+  private keyValue?: Promise<string>;
   private retryBaseMs: number;
 
-  constructor(wire: Wire, config: Config, apiKey: string, retryBaseMs = 1000) {
+  // A function key is resolved on first use, so a key store is opened only when this provider makes a request.
+  constructor(wire: Wire, config: Config, apiKey: string | (() => Promise<string>), retryBaseMs = 1000) {
     this.wire = wire;
     this.config = config;
     this.outputCap = config.max_tokens;
-    this.apiKey = apiKey;
+    this.keySource = apiKey;
     this.retryBaseMs = retryBaseMs;
     this.api = wire.api;
     const context = this.configuredContext(config.model);
     if (context) this.selectModel({ id: config.model, context });
+  }
+
+  private key(): Promise<string> {
+    const source = this.keySource;
+    return this.keyValue ??= typeof source === 'string' ? Promise.resolve(source) : source();
   }
 
   private configuredContext(id: string): number | undefined {
@@ -98,7 +105,7 @@ export class HttpProvider implements Provider {
     const limit = (n: unknown): number | undefined => typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : undefined;
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(this.config.request_timeout_ms)]);
     for (;;) {
-      const res = await fetch(url, { headers: this.wire.headers(this.apiKey), signal: deadline, redirect: 'error' });
+      const res = await fetch(url, { headers: this.wire.headers(await this.key()), signal: deadline, redirect: 'error' });
       if (!res.ok) throw new ProviderError(res.status, `Model list: HTTP ${res.status}`);
       const page = await res.json() as { data?: unknown; has_more?: unknown; last_id?: unknown } | null;
       if (!Array.isArray(page?.data)) throw new Error('Invalid model list');
@@ -304,13 +311,14 @@ export class HttpProvider implements Provider {
   private async once(messages: Message[], tools: ToolSchema[], onDelta: (t: string) => void, signal?: AbortSignal): Promise<Omit<Completion, 'attempts'>> {
     const started = Date.now();
     const timeout = AbortSignal.timeout(this.config.request_timeout_ms);
+    const apiKey = await this.key();
     let res: Response;
     try {
       res = await fetch(this.config.base_url.replace(/\/+$/, '') + this.wire.path, {
         method: 'POST',
         redirect: 'error', // Do not forward provider credentials to a redirect target.
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-        headers: { 'content-type': 'application/json', ...this.wire.headers(this.apiKey) },
+        headers: { 'content-type': 'application/json', ...this.wire.headers(apiKey) },
         body: JSON.stringify(this.body(messages, tools)),
       });
     } catch (e) {
@@ -318,7 +326,7 @@ export class HttpProvider implements Provider {
     }
     if (!res.ok || !res.body) {
       const body = await head(res, 4096); // a proxy may echo the request: the key must not reach the log through an error
-      throw new ProviderError(res.status, `HTTP ${res.status}: ${(this.apiKey ? body.replaceAll(this.apiKey, '[REDACTED]') : body).slice(0, 300)}`, res.headers);
+      throw new ProviderError(res.status, `HTTP ${res.status}: ${(apiKey ? body.replaceAll(apiKey, '[REDACTED]') : body).slice(0, 300)}`, res.headers);
     }
 
     let ttft: number | null = null;

@@ -64,9 +64,12 @@ const style = (sgr: string, s: string) => `\x1b[${sgr}m${s}\x1b[0m`;
 const painter = (theme: Theme) => (tone: Tone, s: string) => style(THEMES[theme][tone], s);
 
 // Overlay rows are painted after the frame. Cursor moves avoid slicing ANSI or wide text underneath.
-export function floatingBox(lines: string[], cols: number, rows: number, theme: Theme = 'Classic'): string {
+export const floatingBox = (lines: string[], cols: number, rows: number, theme: Theme = 'Classic') => floatingRows(lines, cols, rows, theme).join('');
+
+/** One absolutely positioned string per overlay row, so callers can rewrite only the rows that changed. */
+export function floatingRows(lines: string[], cols: number, rows: number, theme: Theme = 'Classic'): string[] {
   const paint = painter(theme);
-  if (cols < MIN_COLS || rows < MIN_ROWS) return '';
+  if (cols < MIN_COLS || rows < MIN_ROWS) return [];
   const w = Math.min(cols - 4, 68);
   const x = Math.floor((cols - w) / 2) + 1;
   const box = [paint('dim', `╭${'─'.repeat(w - 2)}╮`), ...lines.map((s, i) => {
@@ -74,7 +77,7 @@ export function floatingBox(lines: string[], cols: number, rows: number, theme: 
     return paint('dim', '│') + (s.startsWith('> ') ? style('7', text) : paint(i === 0 ? 'accent' : 'plain', text)) + paint('dim', '│');
   }), paint('dim', `╰${'─'.repeat(w - 2)}╯`)];
   const y = Math.max(1, Math.floor((rows - box.length) / 2) + 1);
-  return box.map((s, i) => `\x1b[${y + i};${x}H${s}`).join('');
+  return box.map((s, i) => `\x1b[${y + i};${x}H${s}`);
 }
 
 const mainWidth = (cols: number) => Math.max(1, cols - (cols >= WIDE_COLS ? SIDE_WIDTH + 1 : 0) - 2 * GUTTER.length);

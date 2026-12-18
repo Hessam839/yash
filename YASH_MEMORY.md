@@ -16,3 +16,5 @@
 - On Windows Bun, the combined run_shell integration test can take over 9 seconds; keep its explicit 15-second test budget and retain the separate subprocess timeout assertions.
 - For code_mode, keep child tool events in the audit log but exclude child results from both raw history and SQLite conversation replay; only the outer call ID exists in provider messages.
 - In scripts/smoke-conpty.py, match the approval label and `(1/2/3)` in one regex: ConPTY can send both in one chunk and `expect()` advances past the entire chunk.
+- On Windows, let TUI Git status finish with a bounded timeout and await child close during teardown; aborting execFile caused EPERM when tests immediately removed the workspace.
+- Plan mode replaces root PLAN.json atomically instead of truncating it; tested with a hard link so edits cannot alter another workspace file.

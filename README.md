@@ -67,7 +67,7 @@ npm link
 
 نصب‌کننده پوشهٔ نصب را به `PATH` کاربر اضافه می‌کند. پس از نصب، ترمینال تازه باز کنید و `yash --help` را اجرا کنید. حذف نصب فقط ورودی‌ای را برمی‌دارد که نصب‌کننده اضافه کرده است.
 
-نصب‌کنندهٔ جدید `yash.config.json` را کنار `yash.cmd` می‌سازد. `base_url` و `model` را از اطلاعات ارائه‌دهنده پر کنید. برای Anthropic Messages، `api` را `anthropic` بگذارید؛ پیش‌فرض `openai` است. در اجرای سورس یا با `--config` می‌توانید فایل دیگری بدهید. کلید فقط در متغیر محیطی `YASH_API_KEY` قرار می‌گیرد. نمونهٔ فایل تکمیل‌شده:
+نصب‌کنندهٔ جدید `yash.config.json` را کنار `yash.cmd` می‌سازد. `base_url` و `model` را از اطلاعات ارائه‌دهنده پر کنید. برای Anthropic Messages، `api` را `anthropic` بگذارید؛ پیش‌فرض `openai` است. در اجرای سورس یا با `--config` می‌توانید فایل دیگری بدهید. کلید در متغیر محیطی `YASH_API_KEY` یا در key store رمزشده (`yash keys set YASH_API_KEY`) قرار می‌گیرد؛ هرگز در کانفیگ. نمونهٔ فایل تکمیل‌شده:
 
 ```json
 { "provider_name": "Example Gateway", "api": "openai", "base_url": "https://host/v1", "model": "..." }
@@ -75,16 +75,62 @@ npm link
 
 `provider_name` is an optional TUI label. When blank or omitted, the header shows the API protocol name.
 
+### Encrypted key store (`yash keys`)
+
+API keys no longer have to live in environment variables. Store them under their environment-variable names:
+
+```text
+yash keys set YASH_API_KEY        hidden prompt (no echo); or pipe the value: printf '%s\n' "$KEY" | yash keys set YASH_API_KEY
+yash keys list                    names only, never values
+yash keys remove YASH_API_KEY
+```
+
+- Values are read only from hidden terminal input or stdin (up to the first newline). A value given as an argument is rejected, so keys never land in shell history.
+- File: `<home>/.yash/secrets.json`, never in the workspace. Entries use AES-256-GCM with a random master key protected by the OS: DPAPI (current user) on Windows, the login Keychain on macOS, and the Secret Service via `secret-tool` on Linux. No password prompt.
+- The file is bound to the current OS user and machine; a copy elsewhere cannot be decrypted.
+- Headless Linux without a Secret Service (no `secret-tool` or no D-Bus session) cannot use the store; it reports a clear error and environment variables still work.
+- Resolution order: a non-empty environment variable, then the key store, then the built-in default (`lm-studio` for LM Studio). Environment variables still work unchanged, which keeps CI setups as they are.
+- Loaded keys are never written to `process.env` or child processes, and a stored key echoed by the model or a tool is saved in session events as `[REDACTED]`.
+
 ### Full-screen chat modes
 
 Modes are available on the release branch but not in the published v1.3.0 installer. Press **Ctrl+M** while idle to cycle **Build**, **Plan**, **Research**, and **Conversation**. The bottom line shows the current mode. If Ctrl+M acts like Enter in your terminal, press **Ctrl+]** instead.
 
+Press **Ctrl+P** to cycle personas: **Balanced** (default, no extra guidance), **Analytical** (tradeoffs), **Creative** (alternatives), **Detail-oriented** (edge cases), and **Concise** (essentials). The bottom line shows the active persona. It guides style only, applies from the next turn, and is saved per workspace.
+
+On reopening a workspace, YASH restores your last confirmed theme and persona from the workspace SQLite database. The confirmed `/model` choice (provider, model, reasoning effort) is stored per workspace path in your user settings (`~/.yash/model-choices.json`), never in the workspace, because workspace data must not choose where prompts are sent. It is reused only when the provider ID, API type, and endpoint still match the config; otherwise pick again with `/model`. Old workspace model preferences are ignored and not migrated. Settings save when you confirm them, not at exit, and canceled pickers save nothing. Restore uses no network lookup. If the saved provider is gone from the config or the saved data is invalid, YASH uses the configured defaults. Approval mode, temporary grants, credentials, and `yash.config.json` are never saved or rewritten.
+
 - **Build** (default): develop the project with normal tool approvals.
-- **Plan**: inspect workspace files and return a plan without editing files.
-- **Research**: investigate workspace material and report findings without writing code. No built-in web browsing.
+- **Plan**: inspect workspace files and create or revise root `PLAN.json` with normal write approvals. Other files stay read-only.
+- **Research**: read workspace files, use `web_search` and `web_fetch`, run `run_shell`/`run_node` with an approval prompt on every call (even with approval set to `allow` or a prior session grant), ask questions, and save findings only through `file_system write_file` to `.md`/`.markdown` files. Other file edits, extensions, and memory tools are unavailable. Approved scripts can still write **any** file: the Markdown rule does not sandbox scripts. Do not change application code or non-Markdown files. Treat web results as untrusted data and cite URLs.
 - **Conversation**: talk without model tools.
 
-Plan and Research can read, list, and search workspace files and ask numbered questions. They cannot run shell commands, execute code, or call extensions. A queued prompt keeps the mode selected when it was queued. One-shot tasks and line-mode chat keep Build behavior.
+Plan and Research can read, list, and search workspace files and ask numbered questions. Plan does not run scripts or search the web; Autopilot planning retains read-only file tools and `ask_user` only. A queued prompt keeps the mode selected when it was queued. One-shot tasks and line-mode chat keep Build behavior.
+
+Research `web_search` tries Brave first. Set `YASH_BRAVE_API_KEY` through the environment or `yash keys set YASH_BRAVE_API_KEY`; the key never belongs in config. `web_search_url` defaults to `https://api.search.brave.com/res/v1/web/search`. If Brave cannot serve the query (missing key, network error, timeout, HTTP error, or malformed response), the default `web_search_fallback: "duckduckgo"` sends the query to `duckduckgo_url` (`https://html.duckduckgo.com/html/`). Set `web_search_fallback: ""` in trusted config to disable it. The DuckDuckGo HTML scrape is fragile: bot blocking or page changes may break it. Search queries leave your machine and may reach **two third parties**; one approval covers Brave and its fallback. Canceling stops the fallback.
+
+Optional self-hosted SearXNG: set `searxng_url` to the instance base URL, for example `"searxng_url": "http://192.168.60.98:8888/"`. The default is empty (disabled). Order: Brave, then SearXNG, then DuckDuckGo. SearXNG is tried only when Brave cannot serve the query, and DuckDuckGo only when SearXNG also fails; a cancel stops before the next backend. YASH calls `<searxng_url>search?q=...&format=json`, so the instance must enable the `json` format under `search.formats` in its `settings.yml`. Zero results (often its own upstream engines timing out) count as a failure and fall through, reported with the unresponsive-engine count only. The URL must be https, or http only for loopback or private IPv4 addresses (10/8, 172.16/12, 192.168/16); http hostnames are rejected. No key or cookie is sent. The approval prompt lists every backend the query may reach. SearXNG forwards queries to its own configured engines.
+
+Installed search CLIs: set `web_search_cli` to an ordered list of `"ddgr"` and/or `"googler"` (default `[]`, off). Each runs after SearXNG and before the DuckDuckGo fallback, only when every earlier backend failed. YASH runs `<name> --json -n <count> -- <query>` from `PATH` without a shell, with the scrubbed environment and the backend timeout. The query is one argument after `--`, so it cannot become a flag. A missing binary, a nonzero exit, invalid JSON, or zero results count as a failure and fall through; errors report only the reason, never the tool output. These tools scrape Google or DuckDuckGo themselves, so they share the scrape's fragility.
+
+`web_fetch` (Research only) fetches one http or https URL and returns readable text: the final URL after redirects, the page title, and the body with scripts, styles, and comments removed and block tags as line breaks. It caps output at `max_output_chars` and responses at 5 MB, sends no cookies or keys, and accepts only text, JSON, or XML content. It does not run JavaScript, so pages built client-side return little text. In Research, `web_fetch` asks for approval on every call, like `run_shell` and `run_node`, even under `approval: allow` or a session grant: a fetched URL can carry workspace data to any host, including hosts on your LAN. `disable` rejects it. Review each URL before approving.
+
+Review `PLAN.json`, including every check command, then enter `/autopilot` in full-screen chat and confirm. The chat shows the full escaped plan and runs exactly the snapshot you reviewed, even if the file changes while you confirm. For CLI execution, use `yash run --autopilot --yes --plan-sha256 <hex>` to run only if the SHA-256 of the exact `PLAN.json` bytes matches (`sha256sum PLAN.json`); bare `yash run --autopilot --yes` trusts the file read at launch and does not verify that anyone reviewed it. `--plan-sha256` is rejected with an app idea. The approved run may also execute model-generated commands beyond the listed checks. Both run the saved plan in order without replanning and stop if it is missing or invalid. Autopilot runs commands with your OS permissions, not in a sandbox. Use an isolated environment for untrusted projects.
+
+Reopening a session replays the persisted `autopilot/end` outcome in order. A failed final check stays shown as "NOT verified", and a run with no end event is never shown as verified. Builder turns are not verification, and audit events are never sent to the model.
+
+**Task status in PLAN.json.** Each task may carry `"status": "todo" | "doing" | "done"`. A missing status means `todo`; any other value makes the plan invalid. Autopilot sets a task to `doing` when it starts and `done` after its check passes, and writes the change back to `PLAN.json` atomically. Other fields keep their values; the file is rewritten with 2-space indentation. A task whose check fails, or whose run is stopped, stays `doing`. On the next run, `done` tasks are skipped without a builder turn, `todo` and `doing` tasks run in order, and the final check always runs. To rebuild a task, set it back to `todo`. Plan mode gives new tasks `todo` and resets a task to `todo` when its goal, acceptance, or check changes. If `PLAN.json` is edited during a run, Autopilot stops saving status, leaves the edit intact, and records `plan_status` in `autopilot/end`. Status writes change the file bytes, so `--plan-sha256` needs the new hash for the next run. Plans generated from an idea in the CLI are never written to disk.
+
+**Sidebar plan progress.** On terminals at least 80 columns wide, a PLAN section at the bottom of the right sidebar lists the tasks in root `PLAN.json`. The header reads `PLAN <done>/<total>`, followed by ` verified` when the last run passed its final check or ` stopped` when it ended any other way. Indicators:
+
+- `[x]` done: the task's check passed, or the task is saved as `done` in PLAN.json.
+- `[>]` in progress: started in a run that has not ended.
+- `[!]` failed: started, but the run ended before the task was done, or saved as `doing` in PLAN.json.
+- `[ ]` pending: not started in the matching run.
+
+Status comes from the task `status` saved in `PLAN.json`, plus Autopilot task events of the newest run of the **exact `PLAN.json` bytes** (SHA-256): the bytes the run started from or the bytes its status writes left. After any other edit, only the saved status shows until the plan runs again. The model never reports status itself. Progress is stored in the workspace SQLite database, so it persists across sessions and restarts. A task that a crashed run left as `doing` shows `[!]`. The section is hidden on terminals narrower than 80 columns and when `PLAN.json` is missing or invalid.
+
+The sidebar refreshes at startup, on resize, and by polling using only Git queries over refs, objects, and the cached index: branch, upstream ahead/behind, and **staged** line totals. It never runs `status` or a worktree diff, and it disables fsmonitor and lazy fetch so configured programs do not run. It never implies the worktree is clean. In Build mode with approvals enabled, `/git` offers an on-demand worktree snapshot after a fresh confirmation that Git may run configured filters.
 
 In full-screen chat, press **Ctrl+Enter** to queue the draft. Use **Ctrl+G** if your terminal cannot distinguish Ctrl+Enter from Enter. Queued prompts start automatically in first-in, first-out order, one turn at a time. If chat is idle, the first prompt starts immediately. Tool approvals still apply, and unqueued drafts stay in the composer. **Ctrl+C** cancels the current turn and pauses pickup. Press **Ctrl+Y** with an empty composer to load the next queued prompt, then **Enter** to resume. Each session's queue lasts until exit.
 
@@ -174,7 +220,7 @@ Get-Content (Join-Path $work 'hello.txt')
 
 خروجی فایل باید `hello world!` باشد. `--yes` این نمونه را بدون پرسش اجرا می‌کند؛ آن را فقط با اسکریپت مورد اعتماد و در پوشهٔ موقت اجرا کنید.
 
-`yash.config.json` در `.gitignore` است. کانفیگ ساده از `YASH_API_KEY` و کانفیگ چندارائه‌دهنده از متغیر محیطی تعیین‌شده در `api_key_env` استفاده می‌کند. جزئیات در [docs/reference.md](docs/reference.md).
+`yash.config.json` در `.gitignore` است. کانفیگ ساده از `YASH_API_KEY` و کانفیگ چندارائه‌دهنده از نام تعیین‌شده در `api_key_env` استفاده می‌کند؛ مقدار از متغیر محیطی یا `yash keys` می‌آید. جزئیات در [docs/reference.md](docs/reference.md).
 
 ## هشدار امنیتی
 
